@@ -19,8 +19,13 @@ export const LOCAL_FILTER_POLICY_KEY = "local_filter_policy" as const;
 export const RUNTIME_ACTIVITY_KEY = "runtime_activity" as const;
 export const CHAT_CATALOG_KEY = "chats_v1" as const;
 export const CONTACTS_SNAPSHOT_HASH_KEY = "contacts_snapshot_hash" as const;
+export const PENDING_JOIN_ROW_IDS_KEY = "pending_join_row_ids" as const;
+export const TAIL_MUTATION_KEYS_KEY = "tail_mutation_keys" as const;
+export const EMITTED_METADATA_CACHE_KEY = "emitted_metadata_cache" as const;
 
 export const MAX_CHAT_CATALOG_ENTRIES = 2_000;
+export const MAX_PENDING_JOIN_ROW_IDS = 512;
+export const MAX_TAIL_MUTATION_KEYS = 256;
 export const OFFLINE_NUDGE_THRESHOLD_MS = 24 * 60 * 60 * 1000;
 
 export const ContactsOnboardingStateSchema: z.ZodType<ContactsOnboardingState> = z.object({
@@ -67,6 +72,12 @@ export const ChatCatalogEntrySchema = z.object({
 export type ChatCatalogEntry = z.infer<typeof ChatCatalogEntrySchema>;
 
 const ChatCatalogListSchema = z.array(ChatCatalogEntrySchema);
+const PendingJoinRowIdsSchema = z.array(z.number().int().positive());
+const TailMutationKeysSchema = z.array(z.tuple([z.number().int().positive(), z.string()]));
+const EmittedMetadataCacheSchema = z.object({
+  profileSourceEventIds: z.array(z.string()),
+  conversationSourceEventIds: z.array(z.tuple([z.string(), z.string()])),
+});
 
 export function normalizeTextingConversationId(rawId: string): string {
   return rawId.trim();
@@ -190,6 +201,99 @@ export class TextingPrefsStore {
   setContactsSnapshotHash(hash: string | null): void {
     if (this.store.isClosed()) return;
     this.writeJson(TXT_APP_PREFS_NAMESPACE, CONTACTS_SNAPSHOT_HASH_KEY, hash ?? "");
+  }
+
+  getPendingJoinRowIds(): number[] {
+    return this.readJson(
+      TXT_APP_PREFS_NAMESPACE,
+      PENDING_JOIN_ROW_IDS_KEY,
+      PendingJoinRowIdsSchema,
+      () => [],
+    );
+  }
+
+  setPendingJoinRowIds(rowIds: Iterable<number>): number[] {
+    const unique = new Set<number>();
+    for (const rowId of rowIds) {
+      if (Number.isInteger(rowId) && rowId > 0) {
+        unique.add(rowId);
+      }
+    }
+    const next = [...unique].sort((a, b) => a - b).slice(-MAX_PENDING_JOIN_ROW_IDS);
+    if (!this.store.isClosed()) {
+      this.writeJson(TXT_APP_PREFS_NAMESPACE, PENDING_JOIN_ROW_IDS_KEY, next);
+    }
+    return next;
+  }
+
+  getTailMutationKeys(): Array<[number, string]> {
+    return this.readJson(
+      TXT_APP_PREFS_NAMESPACE,
+      TAIL_MUTATION_KEYS_KEY,
+      TailMutationKeysSchema,
+      () => [],
+    );
+  }
+
+  setTailMutationKeys(
+    entries: ReadonlyMap<number, string> | ReadonlyArray<readonly [number, string]>,
+  ): Array<[number, string]> {
+    const list = Array.isArray(entries) ? entries : [...entries.entries()];
+    const dedup = new Map<number, string>();
+    for (const [rowId, mutKey] of list) {
+      if (!Number.isInteger(rowId) || rowId <= 0 || typeof mutKey !== "string" || !mutKey) {
+        continue;
+      }
+      dedup.delete(rowId);
+      dedup.set(rowId, mutKey);
+    }
+    const unmutated: Array<[number, string]> = [];
+    const mutated: Array<[number, string]> = [];
+    for (const pair of dedup.entries()) {
+      if (pair[1] === "0:0") {
+        unmutated.push(pair);
+      } else {
+        mutated.push(pair);
+      }
+    }
+    const keptMutated = mutated.slice(-MAX_TAIL_MUTATION_KEYS);
+    const remainingSlots = Math.max(0, MAX_TAIL_MUTATION_KEYS - keptMutated.length);
+    const keptUnmutated = remainingSlots > 0 ? unmutated.slice(-remainingSlots) : [];
+    const bounded = [...keptUnmutated, ...keptMutated];
+    if (!this.store.isClosed()) {
+      this.writeJson(TXT_APP_PREFS_NAMESPACE, TAIL_MUTATION_KEYS_KEY, bounded);
+    }
+    return bounded;
+  }
+
+  getEmittedMetadataCache(): {
+    profileSourceEventIds: string[];
+    conversationSourceEventIds: Array<[string, string]>;
+  } {
+    return this.readJson(
+      TXT_APP_PREFS_NAMESPACE,
+      EMITTED_METADATA_CACHE_KEY,
+      EmittedMetadataCacheSchema,
+      () => ({
+        profileSourceEventIds: [],
+        conversationSourceEventIds: [],
+      }),
+    );
+  }
+
+  setEmittedMetadataCache(input: {
+    profileSourceEventIds: Iterable<string>;
+    conversationSourceEventIds: ReadonlyMap<string, string>;
+  }): void {
+    if (this.store.isClosed()) return;
+    const profiles = Array.from(new Set(input.profileSourceEventIds)).slice(-32);
+    const convEntries = [...input.conversationSourceEventIds.entries()].slice(
+      -MAX_CHAT_CATALOG_ENTRIES,
+    );
+    this.writeJson(TXT_APP_PREFS_NAMESPACE, EMITTED_METADATA_CACHE_KEY, {
+      profileSourceEventIds: profiles,
+      conversationSourceEventIds: convEntries,
+    });
   }
 
   getSyncSettings(): SyncSettingsState {

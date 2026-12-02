@@ -12,6 +12,7 @@ import {
   type NotificationOptions,
   type PlatformAdapters,
 } from "@mnevie/connector-kit/platform";
+import { EncryptedConnectorStore } from "@mnevie/connector-kit/storage";
 import { InMemoryIngestionMockServer } from "@mnevie/connector-kit/testing";
 import type { ContactsLookupPort } from "../src/contacts/contacts-adapter.js";
 import { unixMsToCocoaNanoseconds } from "../src/reader/chat-db-reader.js";
@@ -21,6 +22,7 @@ import {
   loadElectronAutoUpdater,
   startTextingConnectorService,
 } from "../src/runtime/texting-connector-service.js";
+import { TextingPrefsStore } from "../src/store/texting-prefs.js";
 import { createSyntheticChatDb, createTempChatDbPath } from "./helpers/synthetic-chat-db.js";
 
 function createTestAdapters(
@@ -560,5 +562,642 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
     await expect(loadElectronAutoUpdater(async () => ({}))).rejects.toThrow(
       /did not expose autoUpdater/i,
     );
+  });
+
+  it("ignores database_closed gracefully when stop() or executeWipe() races with in-flight probeFullDiskAccess -> syncContacts", async () => {
+    const userDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-txt-race-"));
+    const tempChatDb = createTempChatDbPath();
+    const server = new InMemoryIngestionMockServer();
+    const httpServer = await server.startHttpServer();
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const db = createSyntheticChatDb(tempChatDb.dbPath, "sequoia_15");
+      db.close();
+
+      const instId = "inst_txt_race_1";
+      const tok = "txt_race_tok_1";
+      server.seedInstallation({
+        installationId: instId,
+        provider: "imessage",
+        captureEnabled: true,
+        generation: 1,
+        minClientVersion: TEXTING_CONNECTOR_VERSION,
+        revoked: false,
+        tenantDeleted: false,
+        filterMode: "opt_out",
+        excludedConversationIds: [],
+        attachmentsEnabledConversationIds: [],
+        status: "connected",
+      });
+      server.seedToken({
+        token: tok,
+        installationId: instId,
+        generation: 1,
+        scopes: [...INGESTION_SCOPES],
+      });
+
+      let allowFda = false;
+      const delayedContactsAdapter: ContactsLookupPort = {
+        getAuthorizationStatus: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 75));
+          return "not_determined";
+        },
+        requestAccess: async () => "not_determined",
+        loadContacts: async () => ({ status: "not_determined", contacts: [] }),
+        getSettingsUrl: () =>
+          "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts",
+      };
+
+      const adapters1 = createTestAdapters(path.join(userDir, "stop-race"));
+      const svc1 = await startTextingConnectorService({
+        baseUrl: httpServer.url,
+        personalToken: tok,
+        chatDbPath: tempChatDb.dbPath,
+        contactsAdapter: delayedContactsAdapter,
+        checkFullDiskAccessImpl: () =>
+          allowFda
+            ? { ok: true, status: "granted" }
+            : {
+                ok: false,
+                status: "full_disk_access_denied",
+                errorCode: "full_disk_access_denied",
+                settingsUrl:
+                  "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                message: "operation not permitted",
+              },
+        adapters: adapters1,
+        secretStore: adapters1.secretStore,
+        autoStartSync: false,
+        watchChatDb: false,
+        fdaReprobeIntervalMs: 20,
+        pollIntervalMs: 0,
+        resyncIntervalMs: 0,
+        policyPollIntervalMs: 60_000,
+        drainIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        commandPollIntervalMs: 60_000,
+      });
+
+      await svc1.probeFullDiskAccess();
+      allowFda = true;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await svc1.stop();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      const adapters2 = createTestAdapters(path.join(userDir, "wipe-race"));
+      const svc2 = await startTextingConnectorService({
+        baseUrl: httpServer.url,
+        personalToken: tok,
+        chatDbPath: tempChatDb.dbPath,
+        contactsAdapter: delayedContactsAdapter,
+        adapters: adapters2,
+        secretStore: adapters2.secretStore,
+        autoStartSync: false,
+        watchChatDb: false,
+        fdaReprobeIntervalMs: 0,
+        pollIntervalMs: 0,
+        resyncIntervalMs: 0,
+        policyPollIntervalMs: 60_000,
+        drainIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        commandPollIntervalMs: 60_000,
+      });
+
+      const inFlightProbe = svc2.probeFullDiskAccess();
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      await svc2.runtime!.executeWipe({ reason: "user_unlink", takeover: false });
+      await expect(inFlightProbe).resolves.toMatchObject({ wiped: true });
+      await svc2.stop();
+
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await httpServer.close();
+      tempChatDb.cleanup();
+      fs.rmSync(userDir, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers delayed chat_message_join rows on resyncNow() and prevents >6h post-restart 409 event_conflict", async () => {
+    const userDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-txt-resync-"));
+    const tempChatDb = createTempChatDbPath();
+    const server = new InMemoryIngestionMockServer();
+    const httpServer = await server.startHttpServer();
+    let nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+    server.setNow(() => new Date(nowMs));
+
+    try {
+      const db = createSyntheticChatDb(tempChatDb.dbPath, "sequoia_15");
+      const { chatRowId } = seedChatAndMessage(db, {
+        chatGuid: "iMessage;-;+15553330001",
+        chatIdentifier: "+15553330001",
+        chatStyle: 45,
+        handleIdStr: "+15553330001",
+        msgGuid: "msg-initial-before-connect",
+        msgText: "Before connect",
+        dateMs: nowMs - 60_000,
+      });
+
+      const instId = "inst_txt_resync_1";
+      const tok = "txt_resync_tok_1";
+      server.seedInstallation({
+        installationId: instId,
+        provider: "imessage",
+        captureEnabled: true,
+        generation: 1,
+        minClientVersion: TEXTING_CONNECTOR_VERSION,
+        revoked: false,
+        tenantDeleted: false,
+        filterMode: "opt_out",
+        excludedConversationIds: [],
+        attachmentsEnabledConversationIds: [],
+        status: "connected",
+      });
+      server.seedToken({
+        token: tok,
+        installationId: instId,
+        generation: 1,
+        scopes: [...INGESTION_SCOPES],
+      });
+
+      const adapters1 = createTestAdapters(userDir);
+      const svc1 = await startTextingConnectorService({
+        baseUrl: httpServer.url,
+        personalToken: tok,
+        chatDbPath: tempChatDb.dbPath,
+        contactsAdapter: makeNoContactsAdapter("not_determined"),
+        adapters: adapters1,
+        secretStore: adapters1.secretStore,
+        now: () => nowMs,
+        watchChatDb: false,
+        pollIntervalMs: 0,
+        resyncIntervalMs: 0,
+        policyPollIntervalMs: 60_000,
+        drainIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        commandPollIntervalMs: 60_000,
+      });
+
+      nowMs += 5_000;
+      seedChatAndMessage(db, {
+        chatGuid: "iMessage;-;+15553330001",
+        chatIdentifier: "+15553330001",
+        chatStyle: 45,
+        handleIdStr: "+15553330001",
+        msgGuid: "msg-live-tail",
+        msgText: "Normal live tail message",
+        dateMs: nowMs,
+      });
+      await svc1.syncNow();
+      await svc1.runtime!.drainNow();
+
+      nowMs += 5_000;
+      const handleRow = db
+        .prepare<[string], { ROWID: number }>("SELECT ROWID FROM handle WHERE id = ?")
+        .get("+15553330001")!;
+      const delayedCocoa = unixMsToCocoaNanoseconds(nowMs);
+      const delayedRes = db
+        .prepare(
+          `INSERT INTO message (guid, text, handle_id, service, date, is_from_me, item_type)
+           VALUES (?, ?, ?, 'iMessage', ?, 0, 0)`,
+        )
+        .run("msg-delayed-join", "Arrived before join", handleRow.ROWID, delayedCocoa);
+      const delayedRowId = Number(delayedRes.lastInsertRowid);
+
+      await svc1.syncNow();
+      await svc1.runtime!.drainNow();
+      expect(
+        server
+          .getStoredEvents(instId)
+          .some((e) => e.sourceEventId === "msg-delayed-join"),
+      ).toBe(false);
+      expect(svc1.prefsStore!.getPendingJoinRowIds()).toContain(delayedRowId);
+
+      db.prepare(
+        "INSERT INTO chat_message_join (chat_id, message_id, message_date) VALUES (?, ?, ?)",
+      ).run(chatRowId, delayedRowId, delayedCocoa);
+      await svc1.resyncNow();
+      await svc1.runtime!.drainNow();
+      expect(
+        server
+          .getStoredEvents(instId)
+          .some((e) => e.sourceEventId === "msg-delayed-join" && e.event.kind === "message.created"),
+      ).toBe(true);
+      expect(svc1.prefsStore!.getPendingJoinRowIds()).not.toContain(delayedRowId);
+
+      nowMs += 5_000;
+      db.prepare("UPDATE message SET text = ?, date_edited = ? WHERE ROWID = ?").run(
+        "Arrived before join (edited)",
+        unixMsToCocoaNanoseconds(nowMs),
+        delayedRowId,
+      );
+      await svc1.resyncNow();
+      await svc1.runtime!.drainNow();
+      const countBeforeRestart = server.getStoredEvents(instId).length;
+
+      await svc1.stop();
+      nowMs += 7 * 60 * 60 * 1000;
+
+      const adapters2: PlatformAdapters = {
+        ...createTestAdapters(userDir),
+        secretStore: adapters1.secretStore,
+      };
+      const svc2 = await startTextingConnectorService({
+        baseUrl: httpServer.url,
+        personalToken: tok,
+        chatDbPath: tempChatDb.dbPath,
+        contactsAdapter: makeNoContactsAdapter("not_determined"),
+        adapters: adapters2,
+        secretStore: adapters1.secretStore,
+        now: () => nowMs,
+        watchChatDb: false,
+        pollIntervalMs: 0,
+        resyncIntervalMs: 0,
+        policyPollIntervalMs: 60_000,
+        drainIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        commandPollIntervalMs: 60_000,
+      });
+
+      await svc2.resyncNow();
+      await svc2.runtime!.drainNow();
+
+      expect(svc2.store!.listQuarantinedEvents()).toEqual([]);
+      expect(svc2.store!.getSpoolMetrics().failedBatchesCount).toBe(0);
+      expect(svc2.getUiState().lastError).toBeNull();
+      expect(server.getStoredEvents(instId).length).toBe(countBeforeRestart);
+
+      await svc2.stop();
+      db.close();
+    } finally {
+      await httpServer.close();
+      tempChatDb.cleanup();
+      fs.rmSync(userDir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits account.profile and conversation.upserted (including T09 excluded) after resuming from paused startup", async () => {
+    const userDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-txt-paused-"));
+    const tempChatDb = createTempChatDbPath();
+    const server = new InMemoryIngestionMockServer();
+    const httpServer = await server.startHttpServer();
+    const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+
+    try {
+      const db = createSyntheticChatDb(tempChatDb.dbPath, "sequoia_15");
+      seedChatAndMessage(db, {
+        chatGuid: "iMessage;-;+15554440001",
+        chatIdentifier: "+15554440001",
+        chatStyle: 45,
+        handleIdStr: "+15554440001",
+        msgGuid: "msg-paused-1",
+        msgText: "Normal chat",
+        dateMs: nowMs - 60_000,
+      });
+      seedChatAndMessage(db, {
+        chatGuid: "iMessage;+;chat_paused_excl",
+        chatIdentifier: "chat_paused_excl",
+        chatStyle: 43,
+        chatTitle: "Paused Excluded Group",
+        handleIdStr: "+15554440002",
+        msgGuid: "msg-paused-2",
+        msgText: "Excluded chat",
+        dateMs: nowMs - 30_000,
+      });
+
+      const instId = "inst_txt_paused_1";
+      const tok = "txt_paused_tok_1";
+      server.seedInstallation({
+        installationId: instId,
+        provider: "imessage",
+        captureEnabled: true,
+        generation: 1,
+        minClientVersion: TEXTING_CONNECTOR_VERSION,
+        revoked: false,
+        tenantDeleted: false,
+        filterMode: "opt_out",
+        excludedConversationIds: ["iMessage;+;chat_paused_excl"],
+        attachmentsEnabledConversationIds: [],
+        status: "connected",
+      });
+      server.seedToken({
+        token: tok,
+        installationId: instId,
+        generation: 1,
+        scopes: [...INGESTION_SCOPES],
+      });
+
+      const adapters = createTestAdapters(userDir);
+      fs.mkdirSync(path.dirname(adapters.paths.dbPath), { recursive: true, mode: 0o700 });
+      const preStore = await EncryptedConnectorStore.open({
+        dbPath: adapters.paths.dbPath,
+        secretStore: adapters.secretStore,
+        now: () => nowMs,
+      });
+      const prePrefs = new TextingPrefsStore({ store: preStore, now: () => nowMs });
+      prePrefs.setSyncSettings({ localCapturePaused: true });
+      preStore.close();
+
+      const svc = await startTextingConnectorService({
+        baseUrl: httpServer.url,
+        personalToken: tok,
+        chatDbPath: tempChatDb.dbPath,
+        contactsAdapter: makeNoContactsAdapter("not_determined"),
+        adapters,
+        secretStore: adapters.secretStore,
+        now: () => nowMs,
+        watchChatDb: false,
+        pollIntervalMs: 0,
+        resyncIntervalMs: 0,
+        policyPollIntervalMs: 60_000,
+        drainIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        commandPollIntervalMs: 60_000,
+      });
+
+      expect(svc.getUiState().syncSettings.localCapturePaused).toBe(true);
+      expect(svc.getUiState().chats).toHaveLength(2);
+      await svc.refreshChats();
+      await svc.runtime!.drainNow();
+      expect(server.getStoredEvents(instId)).toHaveLength(0);
+
+      await svc.resumeCapture();
+      await svc.runtime!.drainNow();
+
+      const events = server.getStoredEvents(instId).map((r) => r.event);
+      expect(events.some((e) => e.kind === "account.profile")).toBe(true);
+      const normalConv = events.find(
+        (e) =>
+          e.kind === "conversation.upserted" &&
+          e.conversation.externalId === "iMessage;-;+15554440001",
+      );
+      const exclConv = events.find(
+        (e) =>
+          e.kind === "conversation.upserted" &&
+          e.conversation.externalId === "iMessage;+;chat_paused_excl",
+      );
+      expect(normalConv).toBeDefined();
+      expect(exclConv).toBeDefined();
+      if (exclConv?.kind === "conversation.upserted") {
+        expect(exclConv.excluded).toBe(true);
+        expect("members" in exclConv).toBe(false);
+        expect("rosterComplete" in exclConv).toBe(false);
+      }
+      await svc.stop();
+
+      // Also verify server captureEnabled: false startup -> true resume emits account.profile + conversation.upserted.
+      const srvInstId = "inst_txt_paused_srv_1";
+      const srvTok = "txt_paused_srv_tok_1";
+      server.seedInstallation({
+        installationId: srvInstId,
+        provider: "imessage",
+        captureEnabled: false,
+        generation: 1,
+        minClientVersion: TEXTING_CONNECTOR_VERSION,
+        revoked: false,
+        tenantDeleted: false,
+        filterMode: "opt_out",
+        excludedConversationIds: ["iMessage;+;chat_paused_excl"],
+        attachmentsEnabledConversationIds: [],
+        status: "paused",
+      });
+      server.seedToken({
+        token: srvTok,
+        installationId: srvInstId,
+        generation: 1,
+        scopes: [...INGESTION_SCOPES],
+      });
+      const srvAdapters = createTestAdapters(path.join(userDir, "srv-paused"));
+      const srvSvc = await startTextingConnectorService({
+        baseUrl: httpServer.url,
+        personalToken: srvTok,
+        chatDbPath: tempChatDb.dbPath,
+        contactsAdapter: makeNoContactsAdapter("not_determined"),
+        adapters: srvAdapters,
+        secretStore: srvAdapters.secretStore,
+        now: () => nowMs,
+        watchChatDb: false,
+        pollIntervalMs: 0,
+        resyncIntervalMs: 0,
+        policyPollIntervalMs: 60_000,
+        drainIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        commandPollIntervalMs: 60_000,
+      });
+      await srvSvc.runtime!.drainNow();
+      expect(server.getStoredEvents(srvInstId)).toHaveLength(0);
+
+      server.seedInstallation({
+        installationId: srvInstId,
+        provider: "imessage",
+        captureEnabled: true,
+        generation: 1,
+        minClientVersion: TEXTING_CONNECTOR_VERSION,
+        revoked: false,
+        tenantDeleted: false,
+        filterMode: "opt_out",
+        excludedConversationIds: ["iMessage;+;chat_paused_excl"],
+        attachmentsEnabledConversationIds: [],
+        status: "connected",
+      });
+      await srvSvc.refreshPolicy();
+      await srvSvc.syncNow();
+      await srvSvc.runtime!.drainNow();
+      const srvEvents = server.getStoredEvents(srvInstId).map((r) => r.event);
+      expect(srvEvents.some((e) => e.kind === "account.profile")).toBe(true);
+      expect(
+        srvEvents.some(
+          (e) =>
+            e.kind === "conversation.upserted" &&
+            e.conversation.externalId === "iMessage;+;chat_paused_excl" &&
+            e.excluded === true,
+        ),
+      ).toBe(true);
+
+      await srvSvc.stop();
+      db.close();
+    } finally {
+      await httpServer.close();
+      tempChatDb.cleanup();
+      fs.rmSync(userDir, { recursive: true, force: true });
+    }
+  });
+
+  it("caps toggleChatExcluded sourceEventId <= 512 chars on long externalId and long title and drains with 202", async () => {
+    const userDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-txt-longid-"));
+    const tempChatDb = createTempChatDbPath();
+    const server = new InMemoryIngestionMockServer();
+    const httpServer = await server.startHttpServer();
+    const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+
+    try {
+      const longGuid290 = `iMessage;+;${"a".repeat(279)}`;
+      const longTitle290 = "Group Name ".repeat(27).slice(0, 290);
+      const longGuid512 = `iMessage;+;${"b".repeat(501)}`;
+      const longTitle512 = "Title ".repeat(90).slice(0, 512);
+
+      const db = createSyntheticChatDb(tempChatDb.dbPath, "sequoia_15");
+      seedChatAndMessage(db, {
+        chatGuid: longGuid290,
+        chatIdentifier: longGuid290,
+        chatStyle: 43,
+        chatTitle: longTitle290,
+        handleIdStr: "+15556660001",
+        msgGuid: "msg-long-1",
+        msgText: "Hello",
+        dateMs: nowMs - 60_000,
+      });
+      seedChatAndMessage(db, {
+        chatGuid: longGuid512,
+        chatIdentifier: longGuid512,
+        chatStyle: 43,
+        chatTitle: longTitle512,
+        handleIdStr: "+15556660002",
+        msgGuid: "msg-long-2",
+        msgText: "Hello 2",
+        dateMs: nowMs - 30_000,
+      });
+
+      const instId = "inst_txt_long_1";
+      const tok = "txt_long_tok_1";
+      server.seedInstallation({
+        installationId: instId,
+        provider: "imessage",
+        captureEnabled: true,
+        generation: 1,
+        minClientVersion: TEXTING_CONNECTOR_VERSION,
+        revoked: false,
+        tenantDeleted: false,
+        filterMode: "opt_out",
+        excludedConversationIds: [],
+        attachmentsEnabledConversationIds: [],
+        status: "connected",
+      });
+      server.seedToken({
+        token: tok,
+        installationId: instId,
+        generation: 1,
+        scopes: [...INGESTION_SCOPES],
+      });
+
+      const adapters = createTestAdapters(userDir);
+      const svc = await startTextingConnectorService({
+        baseUrl: httpServer.url,
+        personalToken: tok,
+        chatDbPath: tempChatDb.dbPath,
+        contactsAdapter: makeNoContactsAdapter("not_determined"),
+        adapters,
+        secretStore: adapters.secretStore,
+        now: () => nowMs,
+        watchChatDb: false,
+        pollIntervalMs: 0,
+        resyncIntervalMs: 0,
+        policyPollIntervalMs: 60_000,
+        drainIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        commandPollIntervalMs: 60_000,
+      });
+
+      await svc.toggleChatExcluded(longGuid290, true);
+      await svc.toggleChatExcluded(longGuid512, true);
+      await svc.runtime!.drainNow();
+
+      expect(svc.store!.listQuarantinedEvents()).toEqual([]);
+      const exclEvents = server
+        .getStoredEvents(instId)
+        .filter((r) => r.event.kind === "conversation.upserted" && r.event.excluded === true);
+      expect(exclEvents.some((r) => r.event.kind === "conversation.upserted" && r.event.conversation.externalId === longGuid290)).toBe(true);
+      expect(exclEvents.some((r) => r.event.kind === "conversation.upserted" && r.event.conversation.externalId === longGuid512)).toBe(true);
+      for (const item of exclEvents) {
+        expect(item.sourceEventId.length).toBeLessThanOrEqual(512);
+      }
+
+      await svc.stop();
+      db.close();
+    } finally {
+      await httpServer.close();
+      tempChatDb.cleanup();
+      fs.rmSync(userDir, { recursive: true, force: true });
+    }
+  });
+
+  it("paginates listChats beyond 500 conversations in refreshChatCatalogFromDb", async () => {
+    const userDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-txt-505-"));
+    const tempChatDb = createTempChatDbPath();
+    const server = new InMemoryIngestionMockServer();
+    const httpServer = await server.startHttpServer();
+    const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+
+    try {
+      const db = createSyntheticChatDb(tempChatDb.dbPath, "sequoia_15");
+      const insertChat = db.prepare(
+        `INSERT INTO chat (guid, style, chat_identifier, service_name, display_name, last_addressed_handle, account_login)
+         VALUES (?, 45, ?, 'iMessage', NULL, '+15550000001', 'p:+15550000001')`,
+      );
+      db.transaction(() => {
+        for (let i = 1; i <= 505; i += 1) {
+          const phone = `+1555100${String(i).padStart(4, "0")}`;
+          insertChat.run(`iMessage;-;${phone}`, phone);
+        }
+      })();
+
+      const instId = "inst_txt_505_1";
+      const tok = "txt_505_tok_1";
+      server.seedInstallation({
+        installationId: instId,
+        provider: "imessage",
+        captureEnabled: true,
+        generation: 1,
+        minClientVersion: TEXTING_CONNECTOR_VERSION,
+        revoked: false,
+        tenantDeleted: false,
+        filterMode: "opt_out",
+        excludedConversationIds: [],
+        attachmentsEnabledConversationIds: [],
+        status: "connected",
+      });
+      server.seedToken({
+        token: tok,
+        installationId: instId,
+        generation: 1,
+        scopes: [...INGESTION_SCOPES],
+      });
+
+      const adapters = createTestAdapters(userDir);
+      const svc = await startTextingConnectorService({
+        baseUrl: httpServer.url,
+        personalToken: tok,
+        chatDbPath: tempChatDb.dbPath,
+        contactsAdapter: makeNoContactsAdapter("not_determined"),
+        adapters,
+        secretStore: adapters.secretStore,
+        now: () => nowMs,
+        watchChatDb: false,
+        pollIntervalMs: 0,
+        resyncIntervalMs: 0,
+        policyPollIntervalMs: 60_000,
+        drainIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        commandPollIntervalMs: 60_000,
+      });
+
+      const state = svc.getUiState();
+      expect(state.chats).toHaveLength(505);
+      expect(
+        state.chats.some((c) => c.externalId === "iMessage;-;+15551000505"),
+      ).toBe(true);
+
+      await svc.stop();
+      db.close();
+    } finally {
+      await httpServer.close();
+      tempChatDb.cleanup();
+      fs.rmSync(userDir, { recursive: true, force: true });
+    }
   });
 });

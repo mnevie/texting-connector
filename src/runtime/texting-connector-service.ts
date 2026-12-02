@@ -37,7 +37,10 @@ import {
   type ConnectorShell,
   type ConnectorShellStatus,
 } from "@mnevie/connector-kit/shell";
-import { EncryptedConnectorStore } from "@mnevie/connector-kit/storage";
+import {
+  EncryptedConnectorStore,
+  EncryptedDatabaseError,
+} from "@mnevie/connector-kit/storage";
 import {
   MacOsContactsAdapter,
   type ContactsLookupPort,
@@ -61,6 +64,7 @@ import {
 } from "../reader/chat-db-reader.js";
 import type { VerifySchemaOptions } from "../reader/schema-guard.js";
 import {
+  MAX_CHAT_CATALOG_ENTRIES,
   OFFLINE_NUDGE_THRESHOLD_MS,
   TextingPrefsStore,
   normalizeTextingConversationId,
@@ -89,6 +93,7 @@ const DEFAULT_FDA_REPROBE_MS = 2_000;
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_RESYNC_INTERVAL_MS = 30_000;
 const DEFAULT_WATCH_DEBOUNCE_MS = 200;
+const CHAT_LIST_PAGE_SIZE = 500;
 
 interface TextingSyncCursor {
   lastRowId: number;
@@ -230,6 +235,32 @@ export function createTextingAutoUpdaterAdapter(options: {
   });
 }
 
+function shortHash(value: string): string {
+  return crypto.createHash("sha256").update(value).digest("hex").slice(0, 8);
+}
+
+function listAllChats(
+  reader: ChatDbReader,
+  maxEntries: number = MAX_CHAT_CATALOG_ENTRIES,
+): ChatDbChatRow[] {
+  const allChats: ChatDbChatRow[] = [];
+  let offset = 0;
+  while (allChats.length < maxEntries) {
+    const remaining = maxEntries - allChats.length;
+    const pageLimit = Math.min(CHAT_LIST_PAGE_SIZE, remaining);
+    const page = reader.listChats({ limit: pageLimit, offset });
+    if (page.length === 0) {
+      break;
+    }
+    allChats.push(...page);
+    if (page.length < pageLimit) {
+      break;
+    }
+    offset += page.length;
+  }
+  return allChats;
+}
+
 function resolveChatExternalId(chat: ChatDbChatRow): string {
   const guid = chat.guid?.trim();
   if (guid) return guid;
@@ -358,11 +389,39 @@ export async function startTextingConnectorService(
 
   const uiListeners = new Set<(state: TextingControlUiState) => void>();
   const emittedChats = new Set<string>();
+  const emittedProfileSourceIds = new Set<string>();
+  const emittedConversationSourceIds = new Map<string, string>();
   const emittedMutationKeys = new Map<number, string>();
+  const pendingJoinRowIds = new Set<number>();
   let effectiveAttachmentsEnabledIds = new Set<string>();
+
+  const isStoreUnavailable = (): boolean =>
+    stopped || wiped || !store || store.isClosed() || !prefsStore;
+
+  const isDatabaseClosedError = (err: unknown): boolean =>
+    err instanceof EncryptedDatabaseError && err.code === "database_closed";
 
   const isEffectiveCapturePaused = (): boolean =>
     localCapturePaused || serverCapturePaused || schemaUnsupported;
+
+  const shouldEmitConversations = (): boolean =>
+    Boolean(
+      runtimeStarted &&
+        !stopped &&
+        !wiped &&
+        !isEffectiveCapturePaused() &&
+        runtime &&
+        !runtime.isWiped() &&
+        !runtime.isAuthPaused() &&
+        !runtime.updateGate.isIngestionPaused() &&
+        store &&
+        !store.isClosed(),
+    );
+
+  const recordEmittedMutationKey = (rowId: number, mutKey: string): void => {
+    emittedMutationKeys.delete(rowId);
+    emittedMutationKeys.set(rowId, mutKey);
+  };
 
   const writeDiagnosticsFile = (snapshot: SanitizedDiagnosticsSnapshot): string => {
     fs.mkdirSync(adapters.paths.diagnosticsDir, { recursive: true, mode: 0o700 });
@@ -627,7 +686,7 @@ export async function startTextingConnectorService(
   };
 
   const emitUiState = (): void => {
-    if (uiListeners.size === 0) return;
+    if (stopped || uiListeners.size === 0) return;
     const snapshot = buildUiState();
     for (const listener of uiListeners) {
       try {
@@ -689,7 +748,7 @@ export async function startTextingConnectorService(
     }
   };
 
-  const enqueueEventsInOrder = (events: readonly IngestEvent[]): void => {
+  const enqueueEventsInOrder = async (events: readonly IngestEvent[]): Promise<boolean> => {
     if (
       !runtime ||
       !runtimeStarted ||
@@ -699,14 +758,16 @@ export async function startTextingConnectorService(
       runtime.isWiped() ||
       runtime.isAuthPaused() ||
       runtime.updateGate.isIngestionPaused() ||
-      store?.isClosed()
+      !store ||
+      store.isClosed()
     ) {
-      return;
+      return false;
     }
     for (const evt of events) {
       runtime.enqueueEvent(evt);
     }
     emitUiState();
+    return true;
   };
 
   const enqueueOrderedTask = (
@@ -727,7 +788,7 @@ export async function startTextingConnectorService(
       await task(targetEpoch);
     };
     const next = ingestChain.then(run, run).catch((err) => {
-      if (stopped || wiped || targetEpoch !== sessionEpoch) {
+      if (stopped || wiped || targetEpoch !== sessionEpoch || isDatabaseClosedError(err)) {
         return;
       }
       lastError = sanitizeErrorCode(err);
@@ -744,15 +805,23 @@ export async function startTextingConnectorService(
     schemaFamily = null;
     schemaErrorReason = err.message;
     lastError = "schema_unsupported";
-    prefsStore?.markOfflineIfUnset(new Date(now()).toISOString());
+    if (!isStoreUnavailable()) {
+      prefsStore?.markOfflineIfUnset(new Date(now()).toISOString());
+    }
     await shell.setState({
       status: "requires_reconnect",
       statusDetail: "schema_unsupported",
     });
+    if (isStoreUnavailable()) {
+      return;
+    }
     if (runtime && runtimeStarted && !wiped && !runtime.isWiped()) {
       await runtime.heartbeatLoop
         .sendHeartbeatNow("requires_reconnect", "schema_unsupported")
         .catch(() => {});
+    }
+    if (isStoreUnavailable()) {
+      return;
     }
     options.onRequiresReconnect?.("schema_unsupported");
     emitUiState();
@@ -765,76 +834,99 @@ export async function startTextingConnectorService(
     closeReader();
     fdaStatus = probeFailure.status;
     lastError = probeFailure.errorCode;
-    prefsStore?.markOfflineIfUnset(new Date(now()).toISOString());
-    if (runtimeStarted && !wiped && !runtime?.isWiped()) {
+    if (!isStoreUnavailable()) {
+      prefsStore?.markOfflineIfUnset(new Date(now()).toISOString());
+    }
+    if (runtimeStarted && !wiped && !stopped && !runtime?.isWiped()) {
       await shell.setState({
         status: "requires_reconnect",
         statusDetail: probeFailure.errorCode,
       });
+    }
+    if (isStoreUnavailable()) {
+      return;
     }
     scheduleFdaReprobe();
     emitUiState();
   };
 
   const syncContactsInternal = async (opts: { forceEmit?: boolean } = {}): Promise<void> => {
-    if (!mapper || !prefsStore || wiped || !store || store.isClosed()) {
+    if (!mapper || isStoreUnavailable()) {
       return;
     }
-    const onboarding = prefsStore.getContactsOnboarding();
-    contactsSkipped = onboarding.skipped;
-    if (onboarding.skipped) {
-      contactsStatus = "skipped";
-      contactsCount = 0;
-      mapper.setAddressBookContacts([]);
-      emitUiState();
-      return;
-    }
-
-    const status = await contactsAdapter.getAuthorizationStatus();
-    if (status !== "authorized") {
-      contactsStatus = status;
-      contactsCount = 0;
-      mapper.setAddressBookContacts([]);
-      prefsStore.setContactsOnboarding({ lastStatus: status });
-      emitUiState();
-      return;
-    }
-
-    const loaded = await contactsAdapter.loadContacts();
-    if (loaded.status !== "authorized") {
-      contactsStatus = loaded.status;
-      contactsCount = 0;
-      mapper.setAddressBookContacts([]);
-      prefsStore.setContactsOnboarding({ lastStatus: loaded.status });
-      emitUiState();
-      return;
-    }
-
-    contactsStatus = "authorized";
-    contactsCount = loaded.contacts.length;
-    prefsStore.setContactsOnboarding({ lastStatus: "authorized", skipped: false });
-    mapper.setAddressBookContacts(loaded.contacts);
-
-    if (runtimeStarted && !isEffectiveCapturePaused() && !runtime?.isWiped()) {
-      const snapshotHash = crypto
-        .createHash("sha256")
-        .update(JSON.stringify(loaded.contacts))
-        .digest("hex");
-      const previousHash = prefsStore.getContactsSnapshotHash();
-      if (opts.forceEmit || snapshotHash !== previousHash) {
-        const events = mapper.mapAddressBookContacts(loaded.contacts);
-        enqueueEventsInOrder(events);
-        prefsStore.setContactsSnapshotHash(snapshotHash);
+    try {
+      const onboarding = prefsStore!.getContactsOnboarding();
+      contactsSkipped = onboarding.skipped;
+      if (onboarding.skipped) {
+        contactsStatus = "skipped";
+        contactsCount = 0;
+        mapper.setAddressBookContacts([]);
+        emitUiState();
+        return;
       }
+
+      const status = await contactsAdapter.getAuthorizationStatus();
+      if (!mapper || isStoreUnavailable()) {
+        return;
+      }
+      if (status !== "authorized") {
+        contactsStatus = status;
+        contactsCount = 0;
+        mapper.setAddressBookContacts([]);
+        prefsStore!.setContactsOnboarding({ lastStatus: status });
+        emitUiState();
+        return;
+      }
+
+      const loaded = await contactsAdapter.loadContacts();
+      if (!mapper || isStoreUnavailable()) {
+        return;
+      }
+      if (loaded.status !== "authorized") {
+        contactsStatus = loaded.status;
+        contactsCount = 0;
+        mapper.setAddressBookContacts([]);
+        prefsStore!.setContactsOnboarding({ lastStatus: loaded.status });
+        emitUiState();
+        return;
+      }
+
+      contactsStatus = "authorized";
+      contactsCount = loaded.contacts.length;
+      prefsStore!.setContactsOnboarding({ lastStatus: "authorized", skipped: false });
+      mapper.setAddressBookContacts(loaded.contacts);
+
+      if (runtimeStarted && !isEffectiveCapturePaused() && !runtime?.isWiped() && !isStoreUnavailable()) {
+        const snapshotHash = crypto
+          .createHash("sha256")
+          .update(JSON.stringify(loaded.contacts))
+          .digest("hex");
+        const previousHash = prefsStore!.getContactsSnapshotHash();
+        if (opts.forceEmit || snapshotHash !== previousHash) {
+          const events = mapper.mapAddressBookContacts(loaded.contacts);
+          const enqueued = await enqueueEventsInOrder(events);
+          if (isStoreUnavailable()) {
+            return;
+          }
+          if (enqueued) {
+            prefsStore!.setContactsSnapshotHash(snapshotHash);
+          }
+        }
+      }
+      emitUiState();
+    } catch (err) {
+      if (isDatabaseClosedError(err)) {
+        return;
+      }
+      throw err;
     }
-    emitUiState();
   };
 
-  const refreshChatCatalogFromDb = (emitConversations: boolean): void => {
-    if (!reader || !mapper || !prefsStore || wiped || store?.isClosed()) {
+  const refreshChatCatalogFromDb = async (emitConversations: boolean): Promise<void> => {
+    if (!reader || !mapper || isStoreUnavailable()) {
       return;
     }
-    const chats = reader.listChats({ limit: 500 });
+    const chats = listAllChats(reader);
     const participantsByChatId = reader.getParticipantsForChatIds(chats.map((c) => c.rowId));
 
     // Resolve self account from chat metadata if available.
@@ -859,8 +951,22 @@ export async function startTextingConnectorService(
           serviceName: selfChat.serviceName,
         });
         if (profileEvt) {
-          enqueueEventsInOrder([profileEvt]);
-          accountProfileEmitted = true;
+          if (emittedProfileSourceIds.has(profileEvt.sourceEventId)) {
+            accountProfileEmitted = true;
+          } else {
+            const enqueued = await enqueueEventsInOrder([profileEvt]);
+            if (isStoreUnavailable() || !reader || !mapper) {
+              return;
+            }
+            if (enqueued) {
+              accountProfileEmitted = true;
+              emittedProfileSourceIds.add(profileEvt.sourceEventId);
+              prefsStore!.setEmittedMetadataCache({
+                profileSourceEventIds: emittedProfileSourceIds,
+                conversationSourceEventIds: emittedConversationSourceIds,
+              });
+            }
+          }
         }
       }
     }
@@ -884,24 +990,46 @@ export async function startTextingConnectorService(
         type: resolveChatType(chat),
         title: mapped.conversation.title ?? null,
       });
-      if (emitConversations && runtimeStarted && !emittedChats.has(mapped.conversation.externalId)) {
+      if (
+        emitConversations &&
+        runtimeStarted &&
+        emittedConversationSourceIds.get(mapped.conversation.externalId) !== mapped.sourceEventId
+      ) {
         convEvents.push(mapped);
-        emittedChats.add(mapped.conversation.externalId);
       }
     }
 
-    prefsStore.upsertChatCatalogEntries(catalogIncoming, { overwriteTitle: true });
+    if (isStoreUnavailable()) {
+      return;
+    }
+    prefsStore!.upsertChatCatalogEntries(catalogIncoming, { overwriteTitle: true });
     if (convEvents.length > 0) {
-      enqueueEventsInOrder(convEvents);
+      const enqueued = await enqueueEventsInOrder(convEvents);
+      if (isStoreUnavailable()) {
+        return;
+      }
+      if (enqueued) {
+        for (const evt of convEvents) {
+          emittedChats.add(evt.conversation.externalId);
+          emittedConversationSourceIds.set(evt.conversation.externalId, evt.sourceEventId);
+        }
+        prefsStore!.setEmittedMetadataCache({
+          profileSourceEventIds: emittedProfileSourceIds,
+          conversationSourceEventIds: emittedConversationSourceIds,
+        });
+      }
     }
     emitUiState();
   };
 
-  const ensureChatUpsertedForMessageRow = (rowChatGuid: string | null, rowChatId: number | null): void => {
-    if (!reader || !mapper || !prefsStore || !runtimeStarted) return;
+  const ensureChatUpsertedForMessageRow = async (
+    rowChatGuid: string | null,
+    rowChatId: number | null,
+  ): Promise<void> => {
+    if (!reader || !mapper || isStoreUnavailable() || !shouldEmitConversations()) return;
     const externalId = rowChatGuid?.trim();
     if (!externalId || emittedChats.has(externalId)) return;
-    const chats = reader.listChats({ limit: 500 });
+    const chats = listAllChats(reader);
     const match = chats.find(
       (c) => (rowChatId !== null && c.rowId === rowChatId) || c.guid === externalId,
     );
@@ -912,19 +1040,35 @@ export async function startTextingConnectorService(
       participants,
       participantsComplete: true,
     });
-    prefsStore.upsertChatCatalogEntries([
+    if (isStoreUnavailable()) return;
+    prefsStore!.upsertChatCatalogEntries([
       {
         externalId: convEvent.conversation.externalId,
         type: resolveChatType(match),
         title: convEvent.conversation.title ?? null,
       },
     ]);
-    enqueueEventsInOrder([convEvent]);
-    emittedChats.add(convEvent.conversation.externalId);
+    if (
+      emittedConversationSourceIds.get(convEvent.conversation.externalId) ===
+      convEvent.sourceEventId
+    ) {
+      emittedChats.add(convEvent.conversation.externalId);
+      return;
+    }
+    const enqueued = await enqueueEventsInOrder([convEvent]);
+    if (isStoreUnavailable()) return;
+    if (enqueued) {
+      emittedChats.add(convEvent.conversation.externalId);
+      emittedConversationSourceIds.set(convEvent.conversation.externalId, convEvent.sourceEventId);
+      prefsStore!.setEmittedMetadataCache({
+        profileSourceEventIds: emittedProfileSourceIds,
+        conversationSourceEventIds: emittedConversationSourceIds,
+      });
+    }
   };
 
-  const runBackfillWindow = (days: number, anchorDate: Date): number => {
-    if (!reader || !mapper || !runtimeStarted || isEffectiveCapturePaused()) {
+  const runBackfillWindow = async (days: number, anchorDate: Date): Promise<number> => {
+    if (!reader || !mapper || isStoreUnavailable() || !shouldEmitConversations()) {
       return readSyncCursor().lastRowId;
     }
     const backfillWindow =
@@ -941,6 +1085,9 @@ export async function startTextingConnectorService(
     const collectedRows = [];
     let afterRowId = 0;
     while (true) {
+      if (!reader || isStoreUnavailable()) {
+        return readSyncCursor().lastRowId;
+      }
       const batch = reader.readMessagesAfterRowId({
         afterRowId,
         minDateCocoaRaw,
@@ -957,7 +1104,14 @@ export async function startTextingConnectorService(
     }
 
     const historyEvents = mapper.mapHistoryBatch({ rows: collectedRows });
-    enqueueEventsInOrder(historyEvents);
+    const enqueued = await enqueueEventsInOrder(historyEvents);
+    if (isStoreUnavailable() || !reader || !mapper) {
+      return readSyncCursor().lastRowId;
+    }
+    if (!enqueued && historyEvents.length > 0) {
+      mapper.setSyncWindow(createLiveSyncWindow(anchorDate));
+      return readSyncCursor().lastRowId;
+    }
 
     const maxRowId = Math.max(afterRowId, reader.getMaxMessageRowId());
     mapper.setSyncWindow(createLiveSyncWindow(anchorDate));
@@ -965,12 +1119,15 @@ export async function startTextingConnectorService(
   };
 
   const runSyncTickInternal = async (): Promise<void> => {
-    if (!reader || !mapper || !prefsStore || !store || store.isClosed() || wiped || stopped) {
+    if (!reader || !mapper || isStoreUnavailable()) {
       return;
     }
 
     try {
-      refreshChatCatalogFromDb(runtimeStarted);
+      await refreshChatCatalogFromDb(shouldEmitConversations());
+      if (!reader || !mapper || isStoreUnavailable()) {
+        return;
+      }
 
       if (
         !runtimeStarted ||
@@ -986,10 +1143,13 @@ export async function startTextingConnectorService(
       if (!cursor.initialSyncDone) {
         const anchorDate =
           options.syncWindow?.mode === "live" ? options.syncWindow.connectedAt : new Date(now());
-        const syncPrefs = prefsStore.getSyncSettings();
+        const syncPrefs = prefsStore!.getSyncSettings();
         let nextLastRowId: number;
         if (options.syncWindow?.mode === "backfill" || syncPrefs.mode === "backfill") {
-          nextLastRowId = runBackfillWindow(syncPrefs.backfillDays, anchorDate);
+          nextLastRowId = await runBackfillWindow(syncPrefs.backfillDays, anchorDate);
+          if (isStoreUnavailable()) {
+            return;
+          }
         } else {
           mapper.setSyncWindow(options.syncWindow ?? createLiveSyncWindow(anchorDate));
           nextLastRowId = reader.getMaxMessageRowId();
@@ -1001,11 +1161,14 @@ export async function startTextingConnectorService(
           connectedAtIso: anchorDate.toISOString(),
           initialSyncDone: true,
         });
-        prefsStore.markConnected(anchorDate.toISOString());
+        prefsStore!.markConnected(anchorDate.toISOString());
         await shell.setState({
           status: isEffectiveCapturePaused() ? "paused" : "connected",
           accountLabel: accountLabel ?? undefined,
         });
+        if (isStoreUnavailable()) {
+          return;
+        }
         emitUiState();
         return;
       }
@@ -1019,7 +1182,13 @@ export async function startTextingConnectorService(
 
       let currentAfterRowId = cursor.lastRowId;
       let processedAny = false;
+      let pendingJoinDirty = false;
+      let tailMutationDirty = false;
+      let pausedMidBatch = false;
       while (true) {
+        if (!reader || !mapper || isStoreUnavailable()) {
+          return;
+        }
         const rows = reader.readMessagesAfterRowId({
           afterRowId: currentAfterRowId,
           limit: 200,
@@ -1027,30 +1196,65 @@ export async function startTextingConnectorService(
         if (rows.length === 0) break;
 
         for (const row of rows) {
-          ensureChatUpsertedForMessageRow(row.chatGuid, row.chatRowId);
+          const hasResolvableConversation = Boolean(
+            row.chatGuid?.trim() || row.chatIdentifier?.trim(),
+          );
+          if (!hasResolvableConversation) {
+            if (!pendingJoinRowIds.has(row.rowId)) {
+              pendingJoinRowIds.add(row.rowId);
+              pendingJoinDirty = true;
+            }
+            currentAfterRowId = Math.max(currentAfterRowId, row.rowId);
+            processedAny = true;
+            continue;
+          }
+
+          await ensureChatUpsertedForMessageRow(row.chatGuid, row.chatRowId);
+          if (!reader || !mapper || isStoreUnavailable()) {
+            return;
+          }
+
           const events = mapper.mapMessageRow(row);
           if (events.length > 0) {
-            enqueueEventsInOrder(events);
+            const enqueued = await enqueueEventsInOrder(events);
+            if (isStoreUnavailable()) {
+              return;
+            }
+            if (!enqueued) {
+              pausedMidBatch = true;
+              break;
+            }
+            const mutKey = `${String(row.dateEditedCocoa ?? 0)}:${String(row.dateRetractedCocoa ?? 0)}`;
+            recordEmittedMutationKey(row.rowId, mutKey);
+            tailMutationDirty = true;
           }
-          emittedMutationKeys.set(
-            row.rowId,
-            `${String(row.dateEditedCocoa ?? 0)}:${String(row.dateRetractedCocoa ?? 0)}`,
-          );
           currentAfterRowId = Math.max(currentAfterRowId, row.rowId);
+          processedAny = true;
         }
-        processedAny = true;
-        if (rows.length < 200) break;
+        if (pausedMidBatch || rows.length < 200) break;
       }
 
+      if (isStoreUnavailable()) {
+        return;
+      }
+      if (pendingJoinDirty) {
+        prefsStore!.setPendingJoinRowIds(pendingJoinRowIds);
+      }
+      if (tailMutationDirty) {
+        prefsStore!.setTailMutationKeys(emittedMutationKeys);
+      }
       if (processedAny && currentAfterRowId !== cursor.lastRowId) {
         writeSyncCursor({
           ...cursor,
           lastRowId: currentAfterRowId,
         });
       }
-      prefsStore.recordLastSeen(new Date(now()).toISOString());
+      prefsStore!.recordLastSeen(new Date(now()).toISOString());
       emitUiState();
     } catch (err) {
+      if (isDatabaseClosedError(err)) {
+        return;
+      }
       if (err instanceof ChatDbSchemaUnsupportedError) {
         await handleSchemaUnsupported(err);
         return;
@@ -1067,16 +1271,8 @@ export async function startTextingConnectorService(
     if (
       !reader ||
       !mapper ||
-      !prefsStore ||
-      !store ||
-      store.isClosed() ||
-      wiped ||
-      stopped ||
-      !runtimeStarted ||
-      isEffectiveCapturePaused() ||
-      runtime?.isWiped() ||
-      runtime?.isAuthPaused() ||
-      runtime?.updateGate.isIngestionPaused()
+      isStoreUnavailable() ||
+      !shouldEmitConversations()
     ) {
       return;
     }
@@ -1087,7 +1283,7 @@ export async function startTextingConnectorService(
     }
 
     try {
-      const cachedPolicy = store.getPolicyCache()?.policy ?? null;
+      const cachedPolicy = store!.getPolicyCache()?.policy ?? null;
       const effectiveMinDateMs = resolveEffectiveMinDateMs({
         nowMs: now(),
         lookbackDays: 7,
@@ -1103,26 +1299,60 @@ export async function startTextingConnectorService(
       });
 
       let maxMutationSeen = cursor.lastMutationCocoaRaw ?? 0;
+      let pendingJoinDirty = false;
+      let tailMutationDirty = false;
       for (const row of mutatedRows) {
+        if (!reader || !mapper || isStoreUnavailable()) {
+          return;
+        }
         const mutKey = `${String(row.dateEditedCocoa ?? 0)}:${String(row.dateRetractedCocoa ?? 0)}`;
         const prevKey = emittedMutationKeys.get(row.rowId);
         const hasMutation =
           Boolean(row.dateEditedCocoa && Number(row.dateEditedCocoa) !== 0) ||
           Boolean(row.dateRetractedCocoa && Number(row.dateRetractedCocoa) !== 0);
 
-        if (prevKey === mutKey) {
-          continue;
-        }
-        if (!hasMutation && prevKey !== undefined) {
+        if (!hasMutation) {
+          const isPendingJoin = pendingJoinRowIds.has(row.rowId);
+          if (row.rowId <= cursor.lastRowId && !isPendingJoin) {
+            continue;
+          }
+          if (prevKey !== undefined) {
+            continue;
+          }
+        } else if (prevKey === mutKey) {
           continue;
         }
 
-        ensureChatUpsertedForMessageRow(row.chatGuid, row.chatRowId);
+        const hasResolvableConversation = Boolean(
+          row.chatGuid?.trim() || row.chatIdentifier?.trim(),
+        );
+        if (!hasResolvableConversation) {
+          if (!pendingJoinRowIds.has(row.rowId)) {
+            pendingJoinRowIds.add(row.rowId);
+            pendingJoinDirty = true;
+          }
+          continue;
+        }
+
+        await ensureChatUpsertedForMessageRow(row.chatGuid, row.chatRowId);
+        if (!reader || !mapper || isStoreUnavailable()) {
+          return;
+        }
         const events = mapper.mapMessageRow(row);
         if (events.length > 0) {
-          enqueueEventsInOrder(events);
+          const enqueued = await enqueueEventsInOrder(events);
+          if (isStoreUnavailable()) {
+            return;
+          }
+          if (!enqueued) {
+            break;
+          }
+          recordEmittedMutationKey(row.rowId, mutKey);
+          tailMutationDirty = true;
         }
-        emittedMutationKeys.set(row.rowId, mutKey);
+        if (pendingJoinRowIds.delete(row.rowId)) {
+          pendingJoinDirty = true;
+        }
 
         if (typeof row.dateEditedCocoa === "number" && row.dateEditedCocoa > maxMutationSeen) {
           maxMutationSeen = row.dateEditedCocoa;
@@ -1135,15 +1365,27 @@ export async function startTextingConnectorService(
         }
       }
 
+      if (isStoreUnavailable()) {
+        return;
+      }
+      if (pendingJoinDirty) {
+        prefsStore!.setPendingJoinRowIds(pendingJoinRowIds);
+      }
+      if (tailMutationDirty) {
+        prefsStore!.setTailMutationKeys(emittedMutationKeys);
+      }
       if (maxMutationSeen > (cursor.lastMutationCocoaRaw ?? 0)) {
         writeSyncCursor({
           ...cursor,
           lastMutationCocoaRaw: maxMutationSeen,
         });
       }
-      prefsStore.recordLastSeen(new Date(now()).toISOString());
+      prefsStore!.recordLastSeen(new Date(now()).toISOString());
       emitUiState();
     } catch (err) {
+      if (isDatabaseClosedError(err)) {
+        return;
+      }
       if (err instanceof ChatDbSchemaUnsupportedError) {
         await handleSchemaUnsupported(err);
         return;
@@ -1204,81 +1446,101 @@ export async function startTextingConnectorService(
     const intervalMs = options.fdaReprobeIntervalMs ?? DEFAULT_FDA_REPROBE_MS;
     if (intervalMs <= 0) return;
     fdaReprobeTimer = setInterval(() => {
-      void probeFullDiskAccessInternal();
+      void probeFullDiskAccessInternal().catch((err) => {
+        if (isDatabaseClosedError(err) || stopped || wiped) {
+          return;
+        }
+        lastError = sanitizeErrorCode(err);
+        options.onError?.(err);
+        emitUiState();
+      });
     }, intervalMs);
   }
 
   async function probeFullDiskAccessInternal(): Promise<TextingControlUiState> {
-    if (stopped || wiped || !store || store.isClosed()) {
+    if (isStoreUnavailable()) {
       return buildUiState();
     }
 
-    const probe = fdaProbeFn(chatDbPath);
-    if (!probe.ok) {
-      fdaStatus = probe.status;
-      closeReader();
-      if (probe.status === "full_disk_access_denied") {
+    try {
+      const probe = fdaProbeFn(chatDbPath);
+      if (!probe.ok) {
+        fdaStatus = probe.status;
+        closeReader();
         lastError = probe.errorCode;
-      } else {
-        lastError = probe.errorCode;
+        scheduleFdaReprobe();
+        emitUiState();
+        return buildUiState();
       }
-      scheduleFdaReprobe();
+
+      fdaStatus = "granted";
+      if (fdaReprobeTimer) {
+        clearInterval(fdaReprobeTimer);
+        fdaReprobeTimer = null;
+      }
+
+      if (!reader) {
+        try {
+          reader = ChatDbReader.open({
+            dbPath: chatDbPath,
+            schemaOptions,
+          });
+          schemaUnsupported = false;
+          schemaFamily = reader.schemaFamily;
+          schemaErrorReason = null;
+          if (
+            lastError === "full_disk_access_denied" ||
+            lastError === "chat_db_not_found" ||
+            lastError === "schema_unsupported"
+          ) {
+            lastError = null;
+          }
+        } catch (err) {
+          if (err instanceof ChatDbSchemaUnsupportedError) {
+            await handleSchemaUnsupported(err);
+            return buildUiState();
+          }
+          if (err instanceof ChatDbAccessError) {
+            await handleChatDbAccessFailure(err.probe);
+            return buildUiState();
+          }
+          throw err;
+        }
+      }
+
+      await syncContactsInternal();
+      if (isStoreUnavailable()) {
+        return buildUiState();
+      }
+      await enqueueOrderedTask(runSyncTickInternal);
+      if (isStoreUnavailable()) {
+        return buildUiState();
+      }
+      startWatchersAndPollers();
+      if (
+        runtimeStarted &&
+        !isEffectiveCapturePaused() &&
+        !runtime?.isAuthPaused() &&
+        !runtime?.updateGate.isIngestionPaused() &&
+        !isStoreUnavailable()
+      ) {
+        await shell.setState({
+          status: "connected",
+          statusDetail: undefined,
+          accountLabel: accountLabel ?? undefined,
+        });
+        if (isStoreUnavailable()) {
+          return buildUiState();
+        }
+      }
       emitUiState();
       return buildUiState();
-    }
-
-    fdaStatus = "granted";
-    if (fdaReprobeTimer) {
-      clearInterval(fdaReprobeTimer);
-      fdaReprobeTimer = null;
-    }
-
-    if (!reader) {
-      try {
-        reader = ChatDbReader.open({
-          dbPath: chatDbPath,
-          schemaOptions,
-        });
-        schemaUnsupported = false;
-        schemaFamily = reader.schemaFamily;
-        schemaErrorReason = null;
-        if (
-          lastError === "full_disk_access_denied" ||
-          lastError === "chat_db_not_found" ||
-          lastError === "schema_unsupported"
-        ) {
-          lastError = null;
-        }
-      } catch (err) {
-        if (err instanceof ChatDbSchemaUnsupportedError) {
-          await handleSchemaUnsupported(err);
-          return buildUiState();
-        }
-        if (err instanceof ChatDbAccessError) {
-          await handleChatDbAccessFailure(err.probe);
-          return buildUiState();
-        }
-        throw err;
+    } catch (err) {
+      if (isDatabaseClosedError(err)) {
+        return buildUiState();
       }
+      throw err;
     }
-
-    await syncContactsInternal();
-    await enqueueOrderedTask(runSyncTickInternal);
-    startWatchersAndPollers();
-    if (
-      runtimeStarted &&
-      !isEffectiveCapturePaused() &&
-      !runtime?.isAuthPaused() &&
-      !runtime?.updateGate.isIngestionPaused()
-    ) {
-      await shell.setState({
-        status: "connected",
-        statusDetail: undefined,
-        accountLabel: accountLabel ?? undefined,
-      });
-    }
-    emitUiState();
-    return buildUiState();
   }
 
   const getCustomMenuItems = (): readonly TrayMenuItem[] => {
@@ -1418,7 +1680,10 @@ export async function startTextingConnectorService(
     stopWatchersAndTimers();
     closeReader();
     emittedChats.clear();
+    emittedProfileSourceIds.clear();
+    emittedConversationSourceIds.clear();
     emittedMutationKeys.clear();
+    pendingJoinRowIds.clear();
     accountProfileEmitted = false;
     accountLabel = null;
     schemaUnsupported = false;
@@ -1462,6 +1727,20 @@ export async function startTextingConnectorService(
     });
 
     prefsStore = new TextingPrefsStore({ store, now });
+    for (const rowId of prefsStore.getPendingJoinRowIds()) {
+      pendingJoinRowIds.add(rowId);
+    }
+    for (const [rowId, mutKey] of prefsStore.getTailMutationKeys()) {
+      recordEmittedMutationKey(rowId, mutKey);
+    }
+    const metadataCache = prefsStore.getEmittedMetadataCache();
+    for (const profileSourceId of metadataCache.profileSourceEventIds) {
+      emittedProfileSourceIds.add(profileSourceId);
+    }
+    for (const [convExternalId, sourceEventId] of metadataCache.conversationSourceEventIds) {
+      emittedConversationSourceIds.set(convExternalId, sourceEventId);
+      emittedChats.add(convExternalId);
+    }
     const syncPrefs = prefsStore.getSyncSettings();
     const contactsOnboarding = prefsStore.getContactsOnboarding();
     contactsSkipped = contactsOnboarding.skipped;
@@ -1568,6 +1847,9 @@ export async function startTextingConnectorService(
                 ? "requires_reconnect"
                 : "reconnecting";
           await shell.setState({ status: nextStatus, statusDetail: undefined });
+          if (runtimeStarted && fdaStatus === "granted" && !isStoreUnavailable()) {
+            void enqueueOrderedTask(runSyncTickInternal);
+          }
         }
         emitUiState();
       },
@@ -1598,6 +1880,11 @@ export async function startTextingConnectorService(
         runtimeStarted = false;
         localCapturePaused = false;
         serverCapturePaused = false;
+        emittedChats.clear();
+        emittedProfileSourceIds.clear();
+        emittedConversationSourceIds.clear();
+        emittedMutationKeys.clear();
+        pendingJoinRowIds.clear();
         takeoverDisplaced = params.takeover;
         lastError = params.takeover
           ? "Active on another computer"
@@ -1708,29 +1995,45 @@ export async function startTextingConnectorService(
   };
 
   const requestContactsAccess = async (): Promise<TextingControlUiState> => {
-    if (wiped || !prefsStore || !store || store.isClosed()) {
+    if (isStoreUnavailable()) {
       return buildUiState();
     }
-    const nextStatus = await contactsAdapter.requestAccess();
-    prefsStore.setContactsOnboarding({
-      skipped: false,
-      lastStatus: nextStatus,
-      promptedAtIso: new Date(now()).toISOString(),
-    });
-    contactsSkipped = false;
-    await syncContactsInternal({ forceEmit: true });
-    if (reader) {
-      refreshChatCatalogFromDb(runtimeStarted);
+    try {
+      const nextStatus = await contactsAdapter.requestAccess();
+      if (isStoreUnavailable()) {
+        return buildUiState();
+      }
+      prefsStore!.setContactsOnboarding({
+        skipped: false,
+        lastStatus: nextStatus,
+        promptedAtIso: new Date(now()).toISOString(),
+      });
+      contactsSkipped = false;
+      await syncContactsInternal({ forceEmit: true });
+      if (isStoreUnavailable()) {
+        return buildUiState();
+      }
+      if (reader) {
+        await refreshChatCatalogFromDb(shouldEmitConversations());
+        if (isStoreUnavailable()) {
+          return buildUiState();
+        }
+      }
+      emitUiState();
+      return buildUiState();
+    } catch (err) {
+      if (isDatabaseClosedError(err)) {
+        return buildUiState();
+      }
+      throw err;
     }
-    emitUiState();
-    return buildUiState();
   };
 
   const skipContacts = async (): Promise<TextingControlUiState> => {
-    if (wiped || !prefsStore || !store || store.isClosed()) {
+    if (isStoreUnavailable()) {
       return buildUiState();
     }
-    prefsStore.setContactsOnboarding({
+    prefsStore!.setContactsOnboarding({
       skipped: true,
       lastStatus: "skipped",
       promptedAtIso: new Date(now()).toISOString(),
@@ -1740,7 +2043,10 @@ export async function startTextingConnectorService(
     contactsCount = 0;
     mapper?.setAddressBookContacts([]);
     if (reader) {
-      refreshChatCatalogFromDb(false);
+      await refreshChatCatalogFromDb(false);
+      if (isStoreUnavailable()) {
+        return buildUiState();
+      }
     }
     emitUiState();
     return buildUiState();
@@ -1759,10 +2065,16 @@ export async function startTextingConnectorService(
     });
 
     if (next.mode === "backfill" && runtimeStarted && reader && !isEffectiveCapturePaused()) {
-      await enqueueOrderedTask(() => {
+      await enqueueOrderedTask(async () => {
+        if (isStoreUnavailable()) {
+          return;
+        }
         const cursor = readSyncCursor();
         const anchor = new Date(now());
-        const nextRowId = runBackfillWindow(next.backfillDays, anchor);
+        const nextRowId = await runBackfillWindow(next.backfillDays, anchor);
+        if (isStoreUnavailable()) {
+          return;
+        }
         writeSyncCursor({
           lastRowId: Math.max(cursor.lastRowId, nextRowId),
           lastMutationCocoaRaw: cursor.lastMutationCocoaRaw,
@@ -1828,8 +2140,12 @@ export async function startTextingConnectorService(
         .find((entry) => entry.externalId === normalizedId);
       const convType = catalogEntry?.type ?? "direct";
       const title = catalogEntry?.title ?? undefined;
+      const digest = shortHash(
+        JSON.stringify({ externalId: normalizedId, title: title ?? null, at: now() }),
+      );
+      const idPart = normalizedId.length > 440 ? shortHash(normalizedId) : normalizedId;
       const excludedEvent: ConversationUpsertedEvent = {
-        sourceEventId: `txt_conv_excl:${normalizedId}:${title ?? ""}:${now()}`,
+        sourceEventId: `txt_conv_excl:${idPart}:${digest}`,
         kind: "conversation.upserted",
         occurredAt: new Date(now()).toISOString(),
         mode: "live",
@@ -1842,9 +2158,14 @@ export async function startTextingConnectorService(
       };
       if (runtime && runtimeStarted && !stopped && !wiped && !runtime.isWiped() && !store.isClosed()) {
         runtime.enqueueEvent(excludedEvent);
+        emittedConversationSourceIds.set(normalizedId, excludedEvent.sourceEventId);
+        prefsStore.setEmittedMetadataCache({
+          profileSourceEventIds: emittedProfileSourceIds,
+          conversationSourceEventIds: emittedConversationSourceIds,
+        });
       }
     } else if (reader && mapper && runtimeStarted) {
-      const chats = reader.listChats({ limit: 500 });
+      const chats = listAllChats(reader);
       const match = chats.find((c) => resolveChatExternalId(c) === normalizedId);
       if (match) {
         const participants = reader.getChatParticipants(match.rowId);
@@ -1853,8 +2174,14 @@ export async function startTextingConnectorService(
           participants,
           participantsComplete: true,
         });
-        enqueueEventsInOrder([includeEvent]);
-        emittedChats.add(normalizedId);
+        if (await enqueueEventsInOrder([includeEvent])) {
+          emittedChats.add(normalizedId);
+          emittedConversationSourceIds.set(normalizedId, includeEvent.sourceEventId);
+          prefsStore.setEmittedMetadataCache({
+            profileSourceEventIds: emittedProfileSourceIds,
+            conversationSourceEventIds: emittedConversationSourceIds,
+          });
+        }
       }
     }
 
@@ -2040,8 +2367,8 @@ export async function startTextingConnectorService(
         normalizeTextingConversationId(conversationExternalId),
       ),
     refreshChats: async () => {
-      await enqueueOrderedTask(() => {
-        refreshChatCatalogFromDb(runtimeStarted);
+      await enqueueOrderedTask(async () => {
+        await refreshChatCatalogFromDb(shouldEmitConversations());
       });
       return buildUiState();
     },
@@ -2081,6 +2408,11 @@ export async function startTextingConnectorService(
       sessionEpoch += 1;
       ingestChain = Promise.resolve();
       runtimeStarted = false;
+      emittedChats.clear();
+      emittedProfileSourceIds.clear();
+      emittedConversationSourceIds.clear();
+      emittedMutationKeys.clear();
+      pendingJoinRowIds.clear();
       stopWatchersAndTimers();
       closeReader();
       uiListeners.clear();

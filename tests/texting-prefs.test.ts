@@ -72,6 +72,24 @@ describe("TextingPrefsStore & TextingSpoolStore", () => {
         "iMessage;-;+15550001001",
       ]);
 
+      // Bounded pendingJoinRowIds (max 512) & tailMutationKeys (max 256, prioritizing mutated rows).
+      const manyRowIds = Array.from({ length: 600 }, (_, i) => i + 1);
+      const savedPending = prefs.setPendingJoinRowIds(manyRowIds);
+      expect(savedPending).toHaveLength(512);
+      expect(savedPending[0]).toBe(89);
+      expect(savedPending[511]).toBe(600);
+      expect(prefs.getPendingJoinRowIds()).toEqual(savedPending);
+
+      const mutEntries = new Map<number, string>();
+      mutEntries.set(5, "786000000:0");
+      for (let i = 100; i < 400; i += 1) {
+        mutEntries.set(i, "0:0");
+      }
+      const savedMut = prefs.setTailMutationKeys(mutEntries);
+      expect(savedMut).toHaveLength(256);
+      expect(savedMut.some(([id, k]) => id === 5 && k === "786000000:0")).toBe(true);
+      expect(prefs.getTailMutationKeys()).toEqual(savedMut);
+
       store.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
