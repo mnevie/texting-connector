@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
+      # macOS-only by design: Swift ContactsHelper, Apple Messages chat.db, and .dmg packaging
+      # are macOS-exclusive (no windows-latest target). Ruleset 28518080 requires "CI (macos-latest)".
       matrix:
         os: [macos-latest]
     steps:

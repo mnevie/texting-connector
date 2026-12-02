@@ -25,6 +25,7 @@ export { INGESTION_SCHEMA_VERSION };
 export * from "./contacts/contacts-adapter.js";
 export * from "./decoder/typedstream.js";
 export * from "./mapper/texting-to-ingest.js";
+export * from "./media/texting-attachment-uploader.js";
 export * from "./reader/chat-db-reader.js";
 export * from "./reader/schema-guard.js";
 export * from "./runtime/texting-connector-service.js";
