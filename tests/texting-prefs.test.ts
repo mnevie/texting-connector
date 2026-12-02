@@ -90,6 +90,23 @@ describe("TextingPrefsStore & TextingSpoolStore", () => {
       expect(savedMut.some(([id, k]) => id === 5 && k === "786000000:0")).toBe(true);
       expect(prefs.getTailMutationKeys()).toEqual(savedMut);
 
+      // Legacy emitted_metadata_cache without transitionCounter defaults cleanly to 0, and persists updates.
+      expect(prefs.getEmittedMetadataCache()).toEqual({
+        transitionCounter: 0,
+        profileSourceEventIds: [],
+        conversationSourceEventIds: [],
+      });
+      prefs.setEmittedMetadataCache({
+        transitionCounter: 7,
+        profileSourceEventIds: ["txt_acct:imessage:self:abc"],
+        conversationSourceEventIds: new Map([["iMessage;-;+15550001001", "txt_conv:id:def"]]),
+      });
+      expect(prefs.getEmittedMetadataCache()).toEqual({
+        transitionCounter: 7,
+        profileSourceEventIds: ["txt_acct:imessage:self:abc"],
+        conversationSourceEventIds: [["iMessage;-;+15550001001", "txt_conv:id:def"]],
+      });
+
       store.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

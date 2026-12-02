@@ -1200,4 +1200,379 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
       fs.rmSync(userDir, { recursive: true, force: true });
     }
   });
+
+  it("un-excludes a previously emitted and excluded chat without 409 event_conflict", async () => {
+    const userDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-txt-unexcl-"));
+    const tempChatDb = createTempChatDbPath();
+    const server = new InMemoryIngestionMockServer();
+    const httpServer = await server.startHttpServer();
+    let nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+    server.setNow(() => new Date(nowMs));
+
+    try {
+      const chatGuid = "iMessage;+;chat_toggle_unexcl";
+      const db = createSyntheticChatDb(tempChatDb.dbPath, "sequoia_15");
+      seedChatAndMessage(db, {
+        chatGuid,
+        chatIdentifier: "chat_toggle_unexcl",
+        chatStyle: 43,
+        chatTitle: "Toggleable Group",
+        handleIdStr: "+15557770001",
+        msgGuid: "msg-unexcl-1",
+        msgText: "Initial message before connect",
+        dateMs: nowMs - 60_000,
+      });
+
+      const instId = "inst_txt_unexcl_1";
+      const tok = "txt_unexcl_tok_1";
+      server.seedInstallation({
+        installationId: instId,
+        provider: "imessage",
+        captureEnabled: true,
+        generation: 1,
+        minClientVersion: TEXTING_CONNECTOR_VERSION,
+        revoked: false,
+        tenantDeleted: false,
+        filterMode: "opt_out",
+        excludedConversationIds: [],
+        attachmentsEnabledConversationIds: [],
+        status: "connected",
+      });
+      server.seedToken({
+        token: tok,
+        installationId: instId,
+        generation: 1,
+        scopes: [...INGESTION_SCOPES],
+      });
+
+      const adapters = createTestAdapters(userDir);
+      const svc = await startTextingConnectorService({
+        baseUrl: httpServer.url,
+        personalToken: tok,
+        chatDbPath: tempChatDb.dbPath,
+        contactsAdapter: makeNoContactsAdapter("not_determined"),
+        adapters,
+        secretStore: adapters.secretStore,
+        now: () => nowMs,
+        watchChatDb: false,
+        pollIntervalMs: 0,
+        resyncIntervalMs: 0,
+        policyPollIntervalMs: 60_000,
+        drainIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        commandPollIntervalMs: 60_000,
+      });
+
+      await svc.runtime!.drainNow();
+
+      nowMs += 10_000;
+      await svc.toggleChatExcluded(chatGuid, true);
+      await svc.runtime!.drainNow();
+
+      nowMs += 10_000;
+      await svc.toggleChatExcluded(chatGuid, false);
+      await svc.runtime!.drainNow();
+
+      expect(svc.store!.listQuarantinedEvents()).toEqual([]);
+      expect(svc.store!.getSpoolMetrics().failedBatchesCount).toBe(0);
+      expect(svc.getUiState().lastError).toBeNull();
+
+      const convEvents = server
+        .getStoredEvents(instId)
+        .map((r) => r.event)
+        .filter(
+          (e) =>
+            e.kind === "conversation.upserted" && e.conversation.externalId === chatGuid,
+        );
+      expect(convEvents).toHaveLength(3);
+      expect(convEvents.map((e) => (e.kind === "conversation.upserted" ? e.excluded : null))).toEqual([
+        false,
+        true,
+        false,
+      ]);
+
+      await svc.stop();
+      db.close();
+    } finally {
+      await httpServer.close();
+      tempChatDb.cleanup();
+      fs.rmSync(userDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles chat title/roster revert (A -> B -> A) and >7h restart without 409 event_conflict or duplicates", async () => {
+    const userDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-txt-revert-"));
+    const tempChatDb = createTempChatDbPath();
+    const server = new InMemoryIngestionMockServer();
+    const httpServer = await server.startHttpServer();
+    let nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+    server.setNow(() => new Date(nowMs));
+
+    try {
+      const chatGuid = "iMessage;+;chat_title_revert";
+      const db = createSyntheticChatDb(tempChatDb.dbPath, "sequoia_15");
+      const { chatRowId } = seedChatAndMessage(db, {
+        chatGuid,
+        chatIdentifier: "chat_title_revert",
+        chatStyle: 43,
+        chatTitle: "Title A",
+        handleIdStr: "+15557770002",
+        msgGuid: "msg-revert-1",
+        msgText: "Before connect",
+        dateMs: nowMs - 60_000,
+      });
+
+      const instId = "inst_txt_revert_1";
+      const tok = "txt_revert_tok_1";
+      server.seedInstallation({
+        installationId: instId,
+        provider: "imessage",
+        captureEnabled: true,
+        generation: 1,
+        minClientVersion: TEXTING_CONNECTOR_VERSION,
+        revoked: false,
+        tenantDeleted: false,
+        filterMode: "opt_out",
+        excludedConversationIds: [],
+        attachmentsEnabledConversationIds: [],
+        status: "connected",
+      });
+      server.seedToken({
+        token: tok,
+        installationId: instId,
+        generation: 1,
+        scopes: [...INGESTION_SCOPES],
+      });
+
+      const adapters1 = createTestAdapters(userDir);
+      const svc1 = await startTextingConnectorService({
+        baseUrl: httpServer.url,
+        personalToken: tok,
+        chatDbPath: tempChatDb.dbPath,
+        contactsAdapter: makeNoContactsAdapter("not_determined"),
+        adapters: adapters1,
+        secretStore: adapters1.secretStore,
+        now: () => nowMs,
+        watchChatDb: false,
+        pollIntervalMs: 0,
+        resyncIntervalMs: 0,
+        policyPollIntervalMs: 60_000,
+        drainIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        commandPollIntervalMs: 60_000,
+      });
+      await svc1.runtime!.drainNow();
+
+      // Rename to Title B + add participant
+      nowMs += 10_000;
+      db.prepare("UPDATE chat SET display_name = ? WHERE ROWID = ?").run("Title B", chatRowId);
+      const extraHandleRes = db
+        .prepare("INSERT INTO handle (id, country, service) VALUES (?, 'us', 'iMessage')")
+        .run("+15557770003");
+      db.prepare("INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (?, ?)").run(
+        chatRowId,
+        Number(extraHandleRes.lastInsertRowid),
+      );
+      await svc1.refreshChats();
+      await svc1.runtime!.drainNow();
+
+      // Revert back to Title A + original participant
+      nowMs += 10_000;
+      db.prepare("UPDATE chat SET display_name = ? WHERE ROWID = ?").run("Title A", chatRowId);
+      db.prepare("DELETE FROM chat_handle_join WHERE chat_id = ? AND handle_id = ?").run(
+        chatRowId,
+        Number(extraHandleRes.lastInsertRowid),
+      );
+      await svc1.refreshChats();
+      await svc1.runtime!.drainNow();
+
+      expect(svc1.store!.listQuarantinedEvents()).toEqual([]);
+      expect(svc1.store!.getSpoolMetrics().failedBatchesCount).toBe(0);
+      expect(svc1.getUiState().lastError).toBeNull();
+
+      const convEventsBeforeRestart = server
+        .getStoredEvents(instId)
+        .map((r) => r.event)
+        .filter(
+          (e) =>
+            e.kind === "conversation.upserted" && e.conversation.externalId === chatGuid,
+        );
+      expect(convEventsBeforeRestart).toHaveLength(3);
+      expect(
+        convEventsBeforeRestart.map((e) =>
+          e.kind === "conversation.upserted" ? e.conversation.title : null,
+        ),
+      ).toEqual(["Title A", "Title B", "Title A"]);
+
+      const countBeforeRestart = server.getStoredEvents(instId).length;
+      await svc1.stop();
+
+      // Restart >7h later with unchanged Title A -> 0 duplicates, 0 409s
+      nowMs += 7 * 60 * 60 * 1000 + 60_000;
+      const adapters2: PlatformAdapters = {
+        ...createTestAdapters(userDir),
+        secretStore: adapters1.secretStore,
+      };
+      const svc2 = await startTextingConnectorService({
+        baseUrl: httpServer.url,
+        personalToken: tok,
+        chatDbPath: tempChatDb.dbPath,
+        contactsAdapter: makeNoContactsAdapter("not_determined"),
+        adapters: adapters2,
+        secretStore: adapters1.secretStore,
+        now: () => nowMs,
+        watchChatDb: false,
+        pollIntervalMs: 0,
+        resyncIntervalMs: 0,
+        policyPollIntervalMs: 60_000,
+        drainIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        commandPollIntervalMs: 60_000,
+      });
+
+      await svc2.refreshChats();
+      await svc2.runtime!.drainNow();
+
+      expect(svc2.store!.listQuarantinedEvents()).toEqual([]);
+      expect(svc2.store!.getSpoolMetrics().failedBatchesCount).toBe(0);
+      expect(svc2.getUiState().lastError).toBeNull();
+      expect(server.getStoredEvents(instId).length).toBe(countBeforeRestart);
+
+      await svc2.stop();
+      db.close();
+    } finally {
+      await httpServer.close();
+      tempChatDb.cleanup();
+      fs.rmSync(userDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles repeat requestContactsAccess() with unchanged contacts and contact name revert (Alice -> Bob -> Alice) without 409s", async () => {
+    const userDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-txt-contacts-revert-"));
+    const tempChatDb = createTempChatDbPath();
+    const server = new InMemoryIngestionMockServer();
+    const httpServer = await server.startHttpServer();
+    let nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+    server.setNow(() => new Date(nowMs));
+
+    try {
+      const db = createSyntheticChatDb(tempChatDb.dbPath, "sequoia_15");
+      seedChatAndMessage(db, {
+        chatGuid: "iMessage;-;+15557770004",
+        chatIdentifier: "+15557770004",
+        chatStyle: 45,
+        handleIdStr: "+15557770004",
+        msgGuid: "msg-contacts-1",
+        msgText: "Before connect",
+        dateMs: nowMs - 60_000,
+      });
+
+      const instId = "inst_txt_contacts_rev_1";
+      const tok = "txt_contacts_rev_tok_1";
+      server.seedInstallation({
+        installationId: instId,
+        provider: "imessage",
+        captureEnabled: true,
+        generation: 1,
+        minClientVersion: TEXTING_CONNECTOR_VERSION,
+        revoked: false,
+        tenantDeleted: false,
+        filterMode: "opt_out",
+        excludedConversationIds: [],
+        attachmentsEnabledConversationIds: [],
+        status: "connected",
+      });
+      server.seedToken({
+        token: tok,
+        installationId: instId,
+        generation: 1,
+        scopes: [...INGESTION_SCOPES],
+      });
+
+      let contactName = "Alice";
+      const contactsAdapter: ContactsLookupPort = {
+        getAuthorizationStatus: async () => "authorized",
+        requestAccess: async () => "authorized",
+        loadContacts: async () => ({
+          status: "authorized",
+          contacts: [
+            {
+              externalId: "c_revert_1",
+              displayName: contactName,
+              phones: ["+15557770004"],
+              emails: [],
+            },
+          ],
+        }),
+        getSettingsUrl: () =>
+          "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts",
+      };
+
+      const adapters = createTestAdapters(userDir);
+      const svc = await startTextingConnectorService({
+        baseUrl: httpServer.url,
+        personalToken: tok,
+        chatDbPath: tempChatDb.dbPath,
+        contactsAdapter,
+        adapters,
+        secretStore: adapters.secretStore,
+        now: () => nowMs,
+        watchChatDb: false,
+        pollIntervalMs: 0,
+        resyncIntervalMs: 0,
+        policyPollIntervalMs: 60_000,
+        drainIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        commandPollIntervalMs: 60_000,
+      });
+
+      await svc.runtime!.drainNow();
+      const countAfterInitial = server
+        .getStoredEvents(instId)
+        .filter((r) => r.event.kind === "identity.observed").length;
+      expect(countAfterInitial).toBe(1);
+
+      // Repeat requestContactsAccess() with unchanged contacts -> skipped cleanly, 0 409s
+      nowMs += 10_000;
+      await svc.requestContactsAccess();
+      await svc.runtime!.drainNow();
+      expect(
+        server
+          .getStoredEvents(instId)
+          .filter((r) => r.event.kind === "identity.observed"),
+      ).toHaveLength(1);
+      expect(svc.store!.listQuarantinedEvents()).toEqual([]);
+
+      // Contact name change Alice -> Bob -> Alice
+      nowMs += 10_000;
+      contactName = "Bob";
+      await svc.refreshContacts();
+      await svc.runtime!.drainNow();
+
+      nowMs += 10_000;
+      contactName = "Alice";
+      await svc.refreshContacts();
+      await svc.runtime!.drainNow();
+
+      expect(svc.store!.listQuarantinedEvents()).toEqual([]);
+      expect(svc.store!.getSpoolMetrics().failedBatchesCount).toBe(0);
+      expect(svc.getUiState().lastError).toBeNull();
+
+      const idEvents = server
+        .getStoredEvents(instId)
+        .map((r) => r.event)
+        .filter((e) => e.kind === "identity.observed");
+      expect(idEvents).toHaveLength(3);
+      expect(
+        idEvents.map((e) => (e.kind === "identity.observed" ? e.subject.displayName : null)),
+      ).toEqual(["Alice", "Bob", "Alice"]);
+
+      await svc.stop();
+      db.close();
+    } finally {
+      await httpServer.close();
+      tempChatDb.cleanup();
+      fs.rmSync(userDir, { recursive: true, force: true });
+    }
+  });
 });

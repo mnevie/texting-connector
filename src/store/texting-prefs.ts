@@ -75,6 +75,7 @@ const ChatCatalogListSchema = z.array(ChatCatalogEntrySchema);
 const PendingJoinRowIdsSchema = z.array(z.number().int().positive());
 const TailMutationKeysSchema = z.array(z.tuple([z.number().int().positive(), z.string()]));
 const EmittedMetadataCacheSchema = z.object({
+  transitionCounter: z.number().int().nonnegative().default(0),
   profileSourceEventIds: z.array(z.string()),
   conversationSourceEventIds: z.array(z.tuple([z.string(), z.string()])),
 });
@@ -267,30 +268,43 @@ export class TextingPrefsStore {
   }
 
   getEmittedMetadataCache(): {
+    transitionCounter: number;
     profileSourceEventIds: string[];
     conversationSourceEventIds: Array<[string, string]>;
   } {
-    return this.readJson(
+    const raw = this.readJson(
       TXT_APP_PREFS_NAMESPACE,
       EMITTED_METADATA_CACHE_KEY,
       EmittedMetadataCacheSchema,
       () => ({
+        transitionCounter: 0,
         profileSourceEventIds: [],
         conversationSourceEventIds: [],
       }),
     );
+    return {
+      transitionCounter: raw.transitionCounter ?? 0,
+      profileSourceEventIds: raw.profileSourceEventIds,
+      conversationSourceEventIds: raw.conversationSourceEventIds,
+    };
   }
 
   setEmittedMetadataCache(input: {
+    transitionCounter?: number;
     profileSourceEventIds: Iterable<string>;
     conversationSourceEventIds: ReadonlyMap<string, string>;
   }): void {
     if (this.store.isClosed()) return;
+    const transitionCounter =
+      input.transitionCounter !== undefined
+        ? Math.max(0, Math.trunc(input.transitionCounter))
+        : this.getEmittedMetadataCache().transitionCounter;
     const profiles = Array.from(new Set(input.profileSourceEventIds)).slice(-32);
     const convEntries = [...input.conversationSourceEventIds.entries()].slice(
       -MAX_CHAT_CATALOG_ENTRIES,
     );
     this.writeJson(TXT_APP_PREFS_NAMESPACE, EMITTED_METADATA_CACHE_KEY, {
+      transitionCounter,
       profileSourceEventIds: profiles,
       conversationSourceEventIds: convEntries,
     });

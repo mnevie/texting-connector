@@ -50,6 +50,7 @@ import {
   TextingToIngestMapper,
   createBackfillSyncWindow,
   createLiveSyncWindow,
+  formatMetadataSourceEventId,
   type SyncWindowConfig,
 } from "../mapper/texting-to-ingest.js";
 import {
@@ -391,12 +392,24 @@ export async function startTextingConnectorService(
   const emittedChats = new Set<string>();
   const emittedProfileSourceIds = new Set<string>();
   const emittedConversationSourceIds = new Map<string, string>();
+  let metadataTransitionCounter = 0;
   const emittedMutationKeys = new Map<number, string>();
   const pendingJoinRowIds = new Set<number>();
   let effectiveAttachmentsEnabledIds = new Set<string>();
 
   const isStoreUnavailable = (): boolean =>
     stopped || wiped || !store || store.isClosed() || !prefsStore;
+
+  const persistEmittedMetadataCache = (): void => {
+    if (!prefsStore || isStoreUnavailable()) {
+      return;
+    }
+    prefsStore.setEmittedMetadataCache({
+      transitionCounter: metadataTransitionCounter,
+      profileSourceEventIds: emittedProfileSourceIds,
+      conversationSourceEventIds: emittedConversationSourceIds,
+    });
+  };
 
   const isDatabaseClosedError = (err: unknown): boolean =>
     err instanceof EncryptedDatabaseError && err.code === "database_closed";
@@ -903,12 +916,19 @@ export async function startTextingConnectorService(
           .digest("hex");
         const previousHash = prefsStore!.getContactsSnapshotHash();
         if (opts.forceEmit || snapshotHash !== previousHash) {
-          const events = mapper.mapAddressBookContacts(loaded.contacts);
+          const nextCounter = metadataTransitionCounter + 1;
+          const events = mapper.mapAddressBookContacts(loaded.contacts, {
+            sourceEventNonce: `t${nextCounter}`,
+          });
           const enqueued = await enqueueEventsInOrder(events);
           if (isStoreUnavailable()) {
             return;
           }
           if (enqueued) {
+            if (events.length > 0) {
+              metadataTransitionCounter = nextCounter;
+              persistEmittedMetadataCache();
+            }
             prefsStore!.setContactsSnapshotHash(snapshotHash);
           }
         }
@@ -945,26 +965,34 @@ export async function startTextingConnectorService(
         accountLabel = label;
       }
       if (emitConversations && !accountProfileEmitted && runtimeStarted) {
-        const profileEvt = mapper.mapAccountProfile({
+        const baseProfileEvt = mapper.mapAccountProfile({
           accountLogin: selfChat.accountLogin,
           lastAddressedHandle: selfChat.lastAddressedHandle,
           serviceName: selfChat.serviceName,
         });
-        if (profileEvt) {
-          if (emittedProfileSourceIds.has(profileEvt.sourceEventId)) {
+        if (baseProfileEvt) {
+          if (emittedProfileSourceIds.has(baseProfileEvt.sourceEventId)) {
             accountProfileEmitted = true;
           } else {
-            const enqueued = await enqueueEventsInOrder([profileEvt]);
-            if (isStoreUnavailable() || !reader || !mapper) {
-              return;
-            }
-            if (enqueued) {
-              accountProfileEmitted = true;
-              emittedProfileSourceIds.add(profileEvt.sourceEventId);
-              prefsStore!.setEmittedMetadataCache({
-                profileSourceEventIds: emittedProfileSourceIds,
-                conversationSourceEventIds: emittedConversationSourceIds,
-              });
+            const nextCounter = metadataTransitionCounter + 1;
+            const profileEvt = mapper.mapAccountProfile({
+              accountLogin: selfChat.accountLogin,
+              lastAddressedHandle: selfChat.lastAddressedHandle,
+              serviceName: selfChat.serviceName,
+              sourceEventNonce: `t${nextCounter}`,
+            });
+            if (profileEvt) {
+              const enqueued = await enqueueEventsInOrder([profileEvt]);
+              if (isStoreUnavailable() || !reader || !mapper) {
+                return;
+              }
+              if (enqueued) {
+                metadataTransitionCounter = nextCounter;
+                accountProfileEmitted = true;
+                emittedProfileSourceIds.clear();
+                emittedProfileSourceIds.add(baseProfileEvt.sourceEventId);
+                persistEmittedMetadataCache();
+              }
             }
           }
         }
@@ -976,26 +1004,41 @@ export async function startTextingConnectorService(
       type: "direct" | "group";
       title?: string | null;
     }> = [];
-    const convEvents: ConversationUpsertedEvent[] = [];
+    const convItems: Array<{
+      baseSourceEventId: string;
+      event: ConversationUpsertedEvent;
+    }> = [];
+    let stagedCounter = metadataTransitionCounter;
 
     for (const chat of chats) {
       const participants = participantsByChatId.get(chat.rowId) ?? [];
-      const mapped = mapper.mapConversation({
+      const baseMapped = mapper.mapConversation({
         chat,
         participants,
         participantsComplete: true,
       });
       catalogIncoming.push({
-        externalId: mapped.conversation.externalId,
+        externalId: baseMapped.conversation.externalId,
         type: resolveChatType(chat),
-        title: mapped.conversation.title ?? null,
+        title: baseMapped.conversation.title ?? null,
       });
       if (
         emitConversations &&
         runtimeStarted &&
-        emittedConversationSourceIds.get(mapped.conversation.externalId) !== mapped.sourceEventId
+        emittedConversationSourceIds.get(baseMapped.conversation.externalId) !==
+          baseMapped.sourceEventId
       ) {
-        convEvents.push(mapped);
+        stagedCounter += 1;
+        const noncedMapped = mapper.mapConversation({
+          chat,
+          participants,
+          participantsComplete: true,
+          sourceEventNonce: `t${stagedCounter}`,
+        });
+        convItems.push({
+          baseSourceEventId: baseMapped.sourceEventId,
+          event: noncedMapped,
+        });
       }
     }
 
@@ -1003,20 +1046,21 @@ export async function startTextingConnectorService(
       return;
     }
     prefsStore!.upsertChatCatalogEntries(catalogIncoming, { overwriteTitle: true });
-    if (convEvents.length > 0) {
-      const enqueued = await enqueueEventsInOrder(convEvents);
+    if (convItems.length > 0) {
+      const enqueued = await enqueueEventsInOrder(convItems.map((item) => item.event));
       if (isStoreUnavailable()) {
         return;
       }
       if (enqueued) {
-        for (const evt of convEvents) {
-          emittedChats.add(evt.conversation.externalId);
-          emittedConversationSourceIds.set(evt.conversation.externalId, evt.sourceEventId);
+        metadataTransitionCounter = stagedCounter;
+        for (const item of convItems) {
+          emittedChats.add(item.event.conversation.externalId);
+          emittedConversationSourceIds.set(
+            item.event.conversation.externalId,
+            item.baseSourceEventId,
+          );
         }
-        prefsStore!.setEmittedMetadataCache({
-          profileSourceEventIds: emittedProfileSourceIds,
-          conversationSourceEventIds: emittedConversationSourceIds,
-        });
+        persistEmittedMetadataCache();
       }
     }
     emitUiState();
@@ -1035,7 +1079,7 @@ export async function startTextingConnectorService(
     );
     if (!match) return;
     const participants = reader.getChatParticipants(match.rowId);
-    const convEvent = mapper.mapConversation({
+    const baseEvent = mapper.mapConversation({
       chat: match,
       participants,
       participantsComplete: true,
@@ -1043,27 +1087,35 @@ export async function startTextingConnectorService(
     if (isStoreUnavailable()) return;
     prefsStore!.upsertChatCatalogEntries([
       {
-        externalId: convEvent.conversation.externalId,
+        externalId: baseEvent.conversation.externalId,
         type: resolveChatType(match),
-        title: convEvent.conversation.title ?? null,
+        title: baseEvent.conversation.title ?? null,
       },
     ]);
     if (
-      emittedConversationSourceIds.get(convEvent.conversation.externalId) ===
-      convEvent.sourceEventId
+      emittedConversationSourceIds.get(baseEvent.conversation.externalId) ===
+      baseEvent.sourceEventId
     ) {
-      emittedChats.add(convEvent.conversation.externalId);
+      emittedChats.add(baseEvent.conversation.externalId);
       return;
     }
+    const nextCounter = metadataTransitionCounter + 1;
+    const convEvent = mapper.mapConversation({
+      chat: match,
+      participants,
+      participantsComplete: true,
+      sourceEventNonce: `t${nextCounter}`,
+    });
     const enqueued = await enqueueEventsInOrder([convEvent]);
     if (isStoreUnavailable()) return;
     if (enqueued) {
+      metadataTransitionCounter = nextCounter;
       emittedChats.add(convEvent.conversation.externalId);
-      emittedConversationSourceIds.set(convEvent.conversation.externalId, convEvent.sourceEventId);
-      prefsStore!.setEmittedMetadataCache({
-        profileSourceEventIds: emittedProfileSourceIds,
-        conversationSourceEventIds: emittedConversationSourceIds,
-      });
+      emittedConversationSourceIds.set(
+        convEvent.conversation.externalId,
+        baseEvent.sourceEventId,
+      );
+      persistEmittedMetadataCache();
     }
   };
 
@@ -1682,6 +1734,7 @@ export async function startTextingConnectorService(
     emittedChats.clear();
     emittedProfileSourceIds.clear();
     emittedConversationSourceIds.clear();
+    metadataTransitionCounter = 0;
     emittedMutationKeys.clear();
     pendingJoinRowIds.clear();
     accountProfileEmitted = false;
@@ -1734,6 +1787,7 @@ export async function startTextingConnectorService(
       recordEmittedMutationKey(rowId, mutKey);
     }
     const metadataCache = prefsStore.getEmittedMetadataCache();
+    metadataTransitionCounter = metadataCache.transitionCounter;
     for (const profileSourceId of metadataCache.profileSourceEventIds) {
       emittedProfileSourceIds.add(profileSourceId);
     }
@@ -1883,6 +1937,7 @@ export async function startTextingConnectorService(
         emittedChats.clear();
         emittedProfileSourceIds.clear();
         emittedConversationSourceIds.clear();
+        metadataTransitionCounter = 0;
         emittedMutationKeys.clear();
         pendingJoinRowIds.clear();
         takeoverDisplaced = params.takeover;
@@ -2009,7 +2064,7 @@ export async function startTextingConnectorService(
         promptedAtIso: new Date(now()).toISOString(),
       });
       contactsSkipped = false;
-      await syncContactsInternal({ forceEmit: true });
+      await syncContactsInternal();
       if (isStoreUnavailable()) {
         return buildUiState();
       }
@@ -2140,47 +2195,62 @@ export async function startTextingConnectorService(
         .find((entry) => entry.externalId === normalizedId);
       const convType = catalogEntry?.type ?? "direct";
       const title = catalogEntry?.title ?? undefined;
-      const digest = shortHash(
-        JSON.stringify({ externalId: normalizedId, title: title ?? null, at: now() }),
-      );
-      const idPart = normalizedId.length > 440 ? shortHash(normalizedId) : normalizedId;
-      const excludedEvent: ConversationUpsertedEvent = {
-        sourceEventId: `txt_conv_excl:${idPart}:${digest}`,
-        kind: "conversation.upserted",
-        occurredAt: new Date(now()).toISOString(),
-        mode: "live",
-        conversation: {
-          externalId: normalizedId,
-          type: convType,
-          ...(title ? { title } : {}),
-        },
-        excluded: true,
-      };
       if (runtime && runtimeStarted && !stopped && !wiped && !runtime.isWiped() && !store.isClosed()) {
-        runtime.enqueueEvent(excludedEvent);
-        emittedConversationSourceIds.set(normalizedId, excludedEvent.sourceEventId);
-        prefsStore.setEmittedMetadataCache({
-          profileSourceEventIds: emittedProfileSourceIds,
-          conversationSourceEventIds: emittedConversationSourceIds,
+        const baseDigest = shortHash(
+          JSON.stringify({ externalId: normalizedId, type: convType, title: title ?? null }),
+        );
+        const canonicalExclBaseId = formatMetadataSourceEventId({
+          prefix: "txt_conv_excl",
+          externalId: normalizedId,
+          digest: baseDigest,
         });
+        const nextCounter = metadataTransitionCounter + 1;
+        const excludedEvent: ConversationUpsertedEvent = {
+          sourceEventId: formatMetadataSourceEventId({
+            prefix: "txt_conv_excl",
+            externalId: normalizedId,
+            digest: baseDigest,
+            sourceEventNonce: `t${nextCounter}`,
+          }),
+          kind: "conversation.upserted",
+          occurredAt: new Date(now()).toISOString(),
+          mode: "live",
+          conversation: {
+            externalId: normalizedId,
+            type: convType,
+            ...(title ? { title } : {}),
+          },
+          excluded: true,
+        };
+        runtime.enqueueEvent(excludedEvent);
+        metadataTransitionCounter = nextCounter;
+        emittedConversationSourceIds.set(normalizedId, canonicalExclBaseId);
+        persistEmittedMetadataCache();
       }
     } else if (reader && mapper && runtimeStarted) {
       const chats = listAllChats(reader);
       const match = chats.find((c) => resolveChatExternalId(c) === normalizedId);
       if (match) {
         const participants = reader.getChatParticipants(match.rowId);
-        const includeEvent = mapper.mapConversation({
+        const baseIncludeEvent = mapper.mapConversation({
           chat: match,
           participants,
           participantsComplete: true,
         });
-        if (await enqueueEventsInOrder([includeEvent])) {
-          emittedChats.add(normalizedId);
-          emittedConversationSourceIds.set(normalizedId, includeEvent.sourceEventId);
-          prefsStore.setEmittedMetadataCache({
-            profileSourceEventIds: emittedProfileSourceIds,
-            conversationSourceEventIds: emittedConversationSourceIds,
+        if (emittedConversationSourceIds.get(normalizedId) !== baseIncludeEvent.sourceEventId) {
+          const nextCounter = metadataTransitionCounter + 1;
+          const includeEvent = mapper.mapConversation({
+            chat: match,
+            participants,
+            participantsComplete: true,
+            sourceEventNonce: `t${nextCounter}`,
           });
+          if (await enqueueEventsInOrder([includeEvent])) {
+            metadataTransitionCounter = nextCounter;
+            emittedChats.add(normalizedId);
+            emittedConversationSourceIds.set(normalizedId, baseIncludeEvent.sourceEventId);
+            persistEmittedMetadataCache();
+          }
         }
       }
     }
