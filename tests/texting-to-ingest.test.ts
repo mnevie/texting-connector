@@ -183,6 +183,36 @@ describe("TextingToIngestMapper (schemaVersion 2.0)", () => {
         { type: "email", value: "me@example.com" },
       ]);
     }
+
+    // Empty-prefix ("p:") or empty ("") chatAccountLogin falls back cleanly to chatLastAddressedHandle
+    for (const emptyLogin of ["p:", "e:", ""]) {
+      const fallbackEvents = mapper.mapMessageRow(
+        makeBaseMessageRow({
+          guid: `out-empty-login-${emptyLogin || "empty"}`,
+          isFromMe: true,
+          handleId: 1,
+          handleIdentifier: "+15557654321",
+          chatAccountLogin: emptyLogin,
+          chatLastAddressedHandle: "me@example.com",
+        }),
+      );
+      assertValidProtocolEvents(fallbackEvents);
+      if (fallbackEvents[0]?.kind === "message.created") {
+        expect(fallbackEvents[0].sender.isSelf).toBe(true);
+        expect(fallbackEvents[0].sender.identifiers).toEqual([
+          { type: "email", value: "me@example.com" },
+        ]);
+      }
+
+      const profileFallback = mapper.mapAccountProfile({
+        accountLogin: emptyLogin,
+        lastAddressedHandle: "+15550002222",
+      });
+      expect(profileFallback).not.toBeNull();
+      expect(profileFallback?.account.identifiers).toEqual([
+        { type: "phone_e164", value: "+15550002222" },
+      ]);
+    }
   });
 
   it("maps account.profile and identity.observed (address_book vs handle-only fallback)", () => {
@@ -630,6 +660,214 @@ describe("TextingToIngestMapper (schemaVersion 2.0)", () => {
       const response = await client.ingestEvents(events);
       expect(response.receipts).toHaveLength(events.length);
       expect(response.receipts.every((r) => r.status === "accepted")).toBe(true);
+    } finally {
+      reader?.close();
+      db.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("emits message.deleted and message.edited in live mode for pre-connectedAt rows mutated after connectedAt via readMutatedMessagesInWindow", () => {
+    const tmp = createTempChatDbPath("mnevie-live-resync-mutated-");
+    const db = createSyntheticChatDb(tmp.dbPath, "sequoia_15");
+    const t0 = Date.UTC(2026, 4, 10, 12, 0, 0);
+    const createdPreConnectMs = t0 - 2 * 86_400_000;
+    const mutatedPostConnectMs = t0 + 60_000;
+    const mutatedPreConnectMs = t0 - 60_000;
+    let reader: ChatDbReader | undefined;
+
+    try {
+      db.prepare("INSERT INTO handle (id, service) VALUES (?, ?)").run(
+        "+15557654321",
+        "iMessage",
+      );
+      db.prepare(
+        "INSERT INTO chat (guid, style, chat_identifier, service_name, account_login, last_addressed_handle) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(
+        "iMessage;-;+15557654321",
+        45,
+        "+15557654321",
+        "iMessage",
+        "p:+15550001111",
+        "+15550001111",
+      );
+
+      // ROWID 1: created at t0 - 2d, retracted in-place at t0 + 60s
+      db.prepare(
+        "INSERT INTO message (guid, text, handle_id, service, date, date_retracted, is_from_me) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "backfilled-retracted-1",
+        null,
+        1,
+        "iMessage",
+        unixMsToCocoaNanoseconds(createdPreConnectMs),
+        unixMsToCocoaNanoseconds(mutatedPostConnectMs),
+        0,
+      );
+      db.prepare("INSERT INTO chat_message_join (chat_id, message_id) VALUES (?, ?)").run(1, 1);
+
+      // ROWID 2: created at t0 - 2d, edited in-place at t0 + 60s
+      db.prepare(
+        "INSERT INTO message (guid, text, handle_id, service, date, date_edited, is_from_me) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "backfilled-edited-2",
+        "Edited backfilled message",
+        1,
+        "iMessage",
+        unixMsToCocoaNanoseconds(createdPreConnectMs),
+        unixMsToCocoaNanoseconds(mutatedPostConnectMs),
+        0,
+      );
+      db.prepare("INSERT INTO chat_message_join (chat_id, message_id) VALUES (?, ?)").run(1, 2);
+
+      // ROWID 3: created at t0 - 2d, edited BEFORE connectedAt (must remain dropped in live mode)
+      db.prepare(
+        "INSERT INTO message (guid, text, handle_id, service, date, date_edited, is_from_me) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "backfilled-stale-edit-3",
+        "Stale pre-connect edit",
+        1,
+        "iMessage",
+        unixMsToCocoaNanoseconds(createdPreConnectMs),
+        unixMsToCocoaNanoseconds(mutatedPreConnectMs),
+        0,
+      );
+      db.prepare("INSERT INTO chat_message_join (chat_id, message_id) VALUES (?, ?)").run(1, 3);
+
+      // ROWID 4: created at t0 - 2d, tapback (must remain dropped in live mode)
+      db.prepare(
+        "INSERT INTO message (guid, text, handle_id, service, date, is_from_me, associated_message_guid, associated_message_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "backfilled-tapback-4",
+        null,
+        1,
+        "iMessage",
+        unixMsToCocoaNanoseconds(createdPreConnectMs),
+        0,
+        "p:0/backfilled-edited-2",
+        2000,
+      );
+      db.prepare("INSERT INTO chat_message_join (chat_id, message_id) VALUES (?, ?)").run(1, 4);
+
+      reader = ChatDbReader.open({ dbPath: tmp.dbPath });
+      const mutatedRows = reader.readMutatedMessagesInWindow({
+        maxRowId: 4,
+        minDateCocoaRaw: unixMsToCocoaNanoseconds(t0 - 7 * 86_400_000),
+        tailRowLookback: 10,
+      });
+
+      const liveMapper = new TextingToIngestMapper({
+        now: () => t0 + 120_000,
+        syncWindow: createLiveSyncWindow(new Date(t0)),
+      });
+
+      const emitted = mutatedRows.flatMap((row) => liveMapper.mapMessageRow(row));
+      assertValidProtocolEvents(emitted);
+      expect(emitted).toHaveLength(2);
+
+      const deleted = emitted.find((e) => e.kind === "message.deleted");
+      expect(deleted).toBeDefined();
+      if (deleted?.kind === "message.deleted") {
+        expect(deleted.targetSourceEventId).toBe("backfilled-retracted-1");
+        expect(deleted.deletionScope).toBe("retracted");
+        expect(deleted.deletedAt).toBe(new Date(mutatedPostConnectMs).toISOString());
+      }
+
+      const edited = emitted.find((e) => e.kind === "message.edited");
+      expect(edited).toBeDefined();
+      if (edited?.kind === "message.edited") {
+        expect(edited.targetSourceEventId).toBe("backfilled-edited-2");
+        expect(edited.editedAt).toBe(new Date(mutatedPostConnectMs).toISOString());
+        expect(edited.message.text).toBe("Edited backfilled message");
+      }
+    } finally {
+      reader?.close();
+      db.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("falls back to attributedBody when message.text is empty or U+FFFC-only in reader + mapper", () => {
+    const tmp = createTempChatDbPath("mnevie-mapper-text-fallback-");
+    const db = createSyntheticChatDb(tmp.dbPath, "sequoia_15");
+    const t0 = Date.UTC(2026, 4, 11, 10, 0, 0);
+    let reader: ChatDbReader | undefined;
+
+    try {
+      db.prepare("INSERT INTO handle (id, service) VALUES (?, ?)").run(
+        "+15557654321",
+        "iMessage",
+      );
+      db.prepare(
+        "INSERT INTO chat (guid, style, chat_identifier, service_name, account_login, last_addressed_handle) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(
+        "iMessage;-;+15557654321",
+        45,
+        "+15557654321",
+        "iMessage",
+        "p:+15550001111",
+        "+15550001111",
+      );
+
+      const blob = buildTypedstreamBuffer("Hello Mnevie");
+      db.prepare(
+        "INSERT INTO message (guid, text, attributedBody, handle_id, service, date, is_from_me) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run("msg-empty-body-1", "", blob, 1, "iMessage", unixMsToCocoaNanoseconds(t0 + 1_000), 0);
+      db.prepare("INSERT INTO chat_message_join (chat_id, message_id) VALUES (?, ?)").run(1, 1);
+
+      db.prepare(
+        "INSERT INTO message (guid, text, attributedBody, handle_id, service, date, is_from_me) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run("msg-fffc-body-2", "\uFFFC", blob, 1, "iMessage", unixMsToCocoaNanoseconds(t0 + 2_000), 0);
+      db.prepare("INSERT INTO chat_message_join (chat_id, message_id) VALUES (?, ?)").run(1, 2);
+
+      reader = ChatDbReader.open({ dbPath: tmp.dbPath });
+      const rows = reader.readMessagesAfterRowId({ afterRowId: 0 });
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.resolvedText).toBe("Hello Mnevie");
+      expect(rows[1]?.resolvedText).toBe("Hello Mnevie");
+
+      const mapper = new TextingToIngestMapper({
+        now: () => t0 + 10_000,
+        syncWindow: createLiveSyncWindow(new Date(t0)),
+      });
+      const events = rows.flatMap((row) => mapper.mapMessageRow(row));
+      assertValidProtocolEvents(events);
+      expect(events).toHaveLength(2);
+      for (const ev of events) {
+        expect(ev.kind).toBe("message.created");
+        if (ev.kind === "message.created") {
+          expect(ev.message.text).toBe("Hello Mnevie");
+        }
+      }
+
+      // Direct mapper check: empty/U+FFFC row.text never shadows decodedAttributedBody or resolvedText
+      const directFallbackEvents = [
+        ...mapper.mapMessageRow(
+          makeBaseMessageRow({
+            guid: "direct-empty-1",
+            dateCocoa: unixMsToCocoaNanoseconds(t0 + 3_000),
+            text: "",
+            decodedAttributedBody: "Hello Mnevie",
+            resolvedText: null,
+          }),
+        ),
+        ...mapper.mapMessageRow(
+          makeBaseMessageRow({
+            guid: "direct-fffc-2",
+            dateCocoa: unixMsToCocoaNanoseconds(t0 + 4_000),
+            text: "\uFFFC",
+            decodedAttributedBody: null,
+            resolvedText: "Hello Mnevie",
+          }),
+        ),
+      ];
+      assertValidProtocolEvents(directFallbackEvents);
+      expect(directFallbackEvents).toHaveLength(2);
+      for (const ev of directFallbackEvents) {
+        if (ev.kind === "message.created") {
+          expect(ev.message.text).toBe("Hello Mnevie");
+        }
+      }
     } finally {
       reader?.close();
       db.close();

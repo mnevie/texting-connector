@@ -157,6 +157,11 @@ function toNonEmptyString(
   return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
 }
 
+function cleanBodyText(value: string | null | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return toNonEmptyString(value.replace(/\uFFFC/g, ""), MAX_TEXT_LEN);
+}
+
 function shortHash(value: string): string {
   return crypto.createHash("sha256").update(value).digest("hex").slice(0, 8);
 }
@@ -457,6 +462,17 @@ function buildSelfAccountFromHandle(
   };
 }
 
+function resolveSelfAccountFromHandles(params: {
+  accountLogin?: string | null;
+  lastAddressedHandle?: string | null;
+  displayName?: string | null;
+}): TextingSelfAccount | null {
+  return (
+    buildSelfAccountFromHandle(params.accountLogin, params.displayName) ??
+    buildSelfAccountFromHandle(params.lastAddressedHandle, params.displayName)
+  );
+}
+
 export class TextingToIngestMapper {
   private readonly now: () => number;
   private syncWindow: SyncWindowConfig;
@@ -477,11 +493,11 @@ export class TextingToIngestMapper {
     this.onUnknownTransport = options.onUnknownTransport;
 
     this.selfAccount = options.selfAccount
-      ? (buildSelfAccountFromHandle(
-          options.selfAccount.accountLogin ??
-            options.selfAccount.lastAddressedHandle,
-          options.selfAccount.displayName,
-        ) ?? null)
+      ? resolveSelfAccountFromHandles({
+          accountLogin: options.selfAccount.accountLogin,
+          lastAddressedHandle: options.selfAccount.lastAddressedHandle,
+          displayName: options.selfAccount.displayName,
+        })
       : null;
 
     if (options.contacts) {
@@ -504,11 +520,7 @@ export class TextingToIngestMapper {
     lastAddressedHandle?: string | null;
     displayName?: string | null;
   }): void {
-    this.selfAccount =
-      buildSelfAccountFromHandle(
-        params.accountLogin ?? params.lastAddressedHandle,
-        params.displayName,
-      ) ?? null;
+    this.selfAccount = resolveSelfAccountFromHandles(params);
   }
 
   setAddressBookContacts(contacts: ReadonlyArray<TextingContactRecord>): void {
@@ -581,10 +593,11 @@ export class TextingToIngestMapper {
     chatLastAddressedHandle?: string | null;
   }): ActorParticipant {
     const perChat =
-      buildSelfAccountFromHandle(
-        params.chatAccountLogin ?? params.chatLastAddressedHandle,
-        this.selfAccount?.displayName,
-      ) ?? this.selfAccount;
+      resolveSelfAccountFromHandles({
+        accountLogin: params.chatAccountLogin,
+        lastAddressedHandle: params.chatLastAddressedHandle,
+        displayName: this.selfAccount?.displayName,
+      }) ?? this.selfAccount;
 
     const resolved = perChat ?? buildSelfFallback();
     return {
@@ -620,10 +633,11 @@ export class TextingToIngestMapper {
     mode?: DeliveryMode;
     occurredAt?: Date;
   }): AccountProfileEvent | null {
-    const resolved = buildSelfAccountFromHandle(
-      params.accountLogin ?? params.lastAddressedHandle,
-      params.displayName,
-    );
+    const resolved = resolveSelfAccountFromHandles({
+      accountLogin: params.accountLogin,
+      lastAddressedHandle: params.lastAddressedHandle,
+      displayName: params.displayName,
+    });
     if (!resolved) {
       return null;
     }
@@ -954,13 +968,9 @@ export class TextingToIngestMapper {
       return [];
     }
 
+    const fromHistorySync = options.fromHistorySync ?? false;
     const occurredAt =
       cocoaTimestampToDate(row.dateCocoa) ?? new Date(this.now());
-    if (
-      !this.isTimestampAllowed(occurredAt, options.fromHistorySync ?? false)
-    ) {
-      return [];
-    }
 
     const transport = resolveTextingTransport(
       row.service,
@@ -977,6 +987,9 @@ export class TextingToIngestMapper {
       (row.associatedMessageType >= 2000 && row.associatedMessageType <= 2006) ||
       (row.associatedMessageType >= 3000 && row.associatedMessageType <= 3006);
     if (isTapbackRange) {
+      if (!this.isTimestampAllowed(occurredAt, fromHistorySync)) {
+        return [];
+      }
       const tapback = resolveTapback(
         row.associatedMessageType,
         row.associatedMessageEmoji,
@@ -1024,6 +1037,9 @@ export class TextingToIngestMapper {
     // 3. Retracted / unsent check MUST precede date_edited check (D22)
     const retractedAtDate = cocoaTimestampToDate(row.dateRetractedCocoa);
     if (retractedAtDate) {
+      if (!this.isTimestampAllowed(retractedAtDate, fromHistorySync)) {
+        return [];
+      }
       const deletedAtIso = retractedAtDate.toISOString();
       const event: MessageDeletedEvent = {
         sourceEventId: `txt_del:${sourceEventId}:retracted`.slice(
@@ -1044,12 +1060,10 @@ export class TextingToIngestMapper {
     }
 
     // 4. Extract body text (strip \uFFFC) and attachment placeholders (uploaded: false)
-    const rawBody =
-      row.text ?? row.decodedAttributedBody ?? row.resolvedText ?? null;
     const cleanedText =
-      rawBody !== null
-        ? toNonEmptyString(rawBody.replace(/\uFFFC/g, ""), MAX_TEXT_LEN)
-        : undefined;
+      cleanBodyText(row.text) ??
+      cleanBodyText(row.decodedAttributedBody) ??
+      cleanBodyText(row.resolvedText);
     const attachments = row.attachments
       .slice(0, 50)
       .map(resolveAttachmentPlaceholder);
@@ -1095,6 +1109,9 @@ export class TextingToIngestMapper {
     // 5. Edited check (date_edited != 0)
     const editedAtDate = cocoaTimestampToDate(row.dateEditedCocoa);
     if (editedAtDate) {
+      if (!this.isTimestampAllowed(editedAtDate, fromHistorySync)) {
+        return [];
+      }
       const editedAtIso = editedAtDate.toISOString();
       const editedEvent: MessageEditedEvent = {
         sourceEventId: `txt_edit:${sourceEventId}:${editedAtIso}`.slice(
@@ -1115,12 +1132,16 @@ export class TextingToIngestMapper {
           ...(attachments.length > 0 ? { attachments } : {}),
         },
       };
-      return options.emitCreatedBeforeEdit
+      return options.emitCreatedBeforeEdit &&
+        this.isTimestampAllowed(occurredAt, fromHistorySync)
         ? [buildCreatedEvent(), editedEvent]
         : [editedEvent];
     }
 
     // 6. Standard message.created
+    if (!this.isTimestampAllowed(occurredAt, fromHistorySync)) {
+      return [];
+    }
     return [buildCreatedEvent()];
   }
 

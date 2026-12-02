@@ -403,6 +403,14 @@ interface RawAttachmentQueryRow {
   isSticker: number | null;
 }
 
+function normalizeMessageText(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const cleaned = raw.replace(/\uFFFC/g, "").trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 export interface ChatDbReaderOpenOptions {
   dbPath?: string;
   busyTimeoutMs?: number;
@@ -641,7 +649,8 @@ export class ChatDbReader {
 
     return rawRows.map((row) => {
       const decodedAttributedBody = decodeAttributedBodyText(row.attributedBody);
-      const resolvedText = row.text ?? decodedAttributedBody ?? null;
+      const resolvedText =
+        normalizeMessageText(row.text) ?? decodedAttributedBody ?? null;
       return {
         rowId: row.rowId,
         guid: row.guid,

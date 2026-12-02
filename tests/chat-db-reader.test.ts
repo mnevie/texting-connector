@@ -267,4 +267,66 @@ describe("read-only chat.db reader, FDA probe, Cocoa timestamps & WAL consistenc
       tmp.cleanup();
     }
   });
+
+  it("falls back to decoded attributedBody when message.text is empty, whitespace-only, or U+FFFC-only", () => {
+    const tmp = createTempChatDbPath("mnevie-reader-text-fallback-");
+    const writer = createSyntheticChatDb(tmp.dbPath, "sequoia_15", {
+      walMode: true,
+    });
+    let reader: ChatDbReader | undefined;
+
+    try {
+      const t0 = Date.UTC(2026, 3, 5, 9, 0, 0);
+      const c0 = unixMsToCocoaNanoseconds(t0);
+      const blob = buildTypedstreamBuffer("Hello Mnevie");
+
+      writer
+        .prepare("INSERT INTO handle (id, service) VALUES (?, ?)")
+        .run("+15557654321", "iMessage");
+      writer
+        .prepare(
+          "INSERT INTO chat (guid, style, chat_identifier, service_name, account_login, last_addressed_handle) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "iMessage;-;+15557654321",
+          45,
+          "+15557654321",
+          "iMessage",
+          "p:+15550001111",
+          "+15550001111",
+        );
+
+      const cases: Array<{ guid: string; text: string }> = [
+        { guid: "msg-empty-text", text: "" },
+        { guid: "msg-fffc-text", text: "\uFFFC" },
+        { guid: "msg-ws-fffc-text", text: "  \uFFFC \t " },
+      ];
+      for (let i = 0; i < cases.length; i += 1) {
+        const c = cases[i]!;
+        const rowId = i + 1;
+        writer
+          .prepare(
+            "INSERT INTO message (guid, text, attributedBody, handle_id, service, date, is_from_me) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(c.guid, c.text, blob, 1, "iMessage", c0 + i * 1_000_000_000, 0);
+        writer
+          .prepare(
+            "INSERT INTO chat_message_join (chat_id, message_id, message_date) VALUES (?, ?, ?)",
+          )
+          .run(1, rowId, c0 + i * 1_000_000_000);
+      }
+
+      reader = ChatDbReader.open({ dbPath: tmp.dbPath });
+      const rows = reader.readMessagesAfterRowId({ afterRowId: 0 });
+      expect(rows).toHaveLength(3);
+      for (const row of rows) {
+        expect(row.decodedAttributedBody).toBe("Hello Mnevie");
+        expect(row.resolvedText).toBe("Hello Mnevie");
+      }
+    } finally {
+      reader?.close();
+      writer.close();
+      tmp.cleanup();
+    }
+  });
 });
