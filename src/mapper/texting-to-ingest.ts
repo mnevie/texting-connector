@@ -509,6 +509,7 @@ export class TextingToIngestMapper {
   private policy: TextingMapperPolicyContext;
   private excludedIds: ReadonlySet<string>;
   private includedIds: ReadonlySet<string>;
+  private attachmentsEnabledIds: ReadonlySet<string>;
   private selfAccount: TextingSelfAccount | null;
   private readonly contactsByHandle = new Map<string, string>();
   private readonly onUnknownTransport?: (info: UnknownTransportInfo) => void;
@@ -520,6 +521,9 @@ export class TextingToIngestMapper {
     this.policy = options.policy ?? {};
     this.excludedIds = toReadonlySet(this.policy.excludedConversationIds);
     this.includedIds = toReadonlySet(this.policy.includedConversationIds);
+    this.attachmentsEnabledIds = toReadonlySet(
+      this.policy.attachmentsEnabledConversationIds,
+    );
     this.onUnknownTransport = options.onUnknownTransport;
 
     this.selfAccount = options.selfAccount
@@ -543,6 +547,9 @@ export class TextingToIngestMapper {
     this.policy = policy;
     this.excludedIds = toReadonlySet(policy.excludedConversationIds);
     this.includedIds = toReadonlySet(policy.includedConversationIds);
+    this.attachmentsEnabledIds = toReadonlySet(
+      policy.attachmentsEnabledConversationIds,
+    );
   }
 
   setSelfAccount(params: {
@@ -574,6 +581,14 @@ export class TextingToIngestMapper {
       return !this.includedIds.has(conversationExternalId);
     }
     return this.excludedIds.has(conversationExternalId);
+  }
+
+  isConversationAttachmentsEnabled(conversationExternalId: string): boolean {
+    const normalized = conversationExternalId.trim();
+    if (!normalized || this.isConversationExcluded(normalized)) {
+      return false;
+    }
+    return this.attachmentsEnabledIds.has(normalized);
   }
 
   private resolveDeliveryMode(
@@ -1253,4 +1268,118 @@ export class TextingToIngestMapper {
 
     return [started, ...payloadEvents, completed];
   }
+}
+
+const ATTACHMENT_MIME_EXTENSION_MAP = new Map<string, string>([
+  ["application/pdf", ".pdf"],
+  ["image/png", ".png"],
+  ["image/jpeg", ".jpg"],
+  ["image/webp", ".webp"],
+  ["image/heic", ".heic"],
+  ["text/calendar", ".ics"],
+]);
+
+export interface TextingAttachmentDescriptor {
+  conversationExternalId: string;
+  targetSourceEventId: string;
+  eventKind: "message.created" | "message.edited";
+  attachmentIndex: number;
+  kind: AttachmentKind;
+  rawFilename: string | null;
+  mimeType?: string;
+  uti?: string | null;
+  fileName?: string;
+  sizeBytes?: number;
+  isSticker: boolean;
+}
+
+export function synthesizeAttachmentFileName(params: {
+  kind: AttachmentKind;
+  mimeType: string;
+  messageId: string;
+  rawFileName?: string;
+}): string {
+  const cleanedRaw = toNonEmptyString(params.rawFileName, 256);
+  if (cleanedRaw) {
+    return cleanedRaw;
+  }
+  const normalizedMime = normalizeMediaMimeType(params.mimeType);
+  const ext = ATTACHMENT_MIME_EXTENSION_MAP.get(normalizedMime) ?? ".bin";
+  const cleanId =
+    params.messageId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || "msg";
+  const base = `${params.kind}-${cleanId}`;
+  const maxBaseLen = Math.max(1, 256 - ext.length);
+  return `${base.slice(0, maxBaseLen)}${ext}`;
+}
+
+export function extractTextingAttachmentDescriptors(
+  rows: readonly ChatDbMessageRow[],
+  mappedEvents: readonly IngestEvent[],
+): TextingAttachmentDescriptor[] {
+  if (rows.length === 0 || mappedEvents.length === 0) {
+    return [];
+  }
+
+  const rowByGuid = new Map<string, ChatDbMessageRow>();
+  for (const row of rows) {
+    const guid = toNonEmptyString(row.guid, MAX_EXTERNAL_ID_LEN);
+    if (guid && row.attachments.length > 0) {
+      rowByGuid.set(guid, row);
+    }
+  }
+  if (rowByGuid.size === 0) {
+    return [];
+  }
+
+  const descriptors: TextingAttachmentDescriptor[] = [];
+  for (const event of mappedEvents) {
+    if (event.kind !== "message.created" && event.kind !== "message.edited") {
+      continue;
+    }
+    const rawAttachments = event.message.attachments;
+    if (!rawAttachments || rawAttachments.length === 0) {
+      continue;
+    }
+    const targetSourceEventId =
+      event.kind === "message.edited"
+        ? event.targetSourceEventId
+        : event.sourceEventId;
+    const row = rowByGuid.get(targetSourceEventId);
+    if (!row) {
+      continue;
+    }
+    const sliced = row.attachments.slice(0, 50);
+    for (let idx = 0; idx < sliced.length; idx += 1) {
+      const att = sliced[idx]!;
+      const rawMime = toNonEmptyString(att.mimeType, 128);
+      const normalizedMime = rawMime ? normalizeMediaMimeType(rawMime) : undefined;
+      const fileName =
+        toNonEmptyString(att.transferName, 256) ??
+        (att.filename
+          ? toNonEmptyString(att.filename.split("/").pop(), 256)
+          : undefined);
+      const sizeBytes =
+        typeof att.totalBytes === "number" &&
+        Number.isFinite(att.totalBytes) &&
+        att.totalBytes >= 0
+          ? Math.trunc(att.totalBytes)
+          : undefined;
+
+      descriptors.push({
+        conversationExternalId: event.conversation.externalId,
+        targetSourceEventId,
+        eventKind: event.kind,
+        attachmentIndex: idx,
+        kind: inferAttachmentKind(att),
+        rawFilename: att.filename ?? null,
+        ...(normalizedMime ? { mimeType: normalizedMime } : {}),
+        uti: att.uti ?? null,
+        ...(fileName ? { fileName } : {}),
+        ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+        isSticker: att.isSticker,
+      });
+    }
+  }
+
+  return descriptors;
 }

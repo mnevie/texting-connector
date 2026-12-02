@@ -50,9 +50,12 @@ import {
   TextingToIngestMapper,
   createBackfillSyncWindow,
   createLiveSyncWindow,
+  extractTextingAttachmentDescriptors,
   formatMetadataSourceEventId,
   type SyncWindowConfig,
+  type TextingAttachmentDescriptor,
 } from "../mapper/texting-to-ingest.js";
+import { resolveTextingEventAttachments } from "../media/texting-attachment-uploader.js";
 import {
   ChatDbAccessError,
   ChatDbReader,
@@ -114,6 +117,7 @@ export interface TextingConnectorServiceOptions {
   userDataDir?: string;
   personalToken?: string;
   chatDbPath?: string;
+  attachmentsRootDir?: string;
   schemaOptions?: VerifySchemaOptions;
   contactsAdapter?: ContactsLookupPort;
   checkFullDiskAccessImpl?: (dbPath: string) => FullDiskAccessProbeResult;
@@ -812,6 +816,69 @@ export async function startTextingConnectorService(
     return next;
   };
 
+  const resolveAndEnqueueBatch = async (
+    events: readonly IngestEvent[],
+    descriptors: readonly TextingAttachmentDescriptor[],
+    targetEpoch: number,
+  ): Promise<boolean> => {
+    if (
+      stopped ||
+      wiped ||
+      targetEpoch !== sessionEpoch ||
+      !runtime ||
+      runtime.isWiped() ||
+      store?.isClosed() ||
+      events.length === 0
+    ) {
+      return false;
+    }
+    if (descriptors.length === 0) {
+      return await enqueueEventsInOrder(events);
+    }
+    const activeRuntime = runtime;
+    const activeMapper = mapper;
+    if (!activeMapper) {
+      return await enqueueEventsInOrder(events);
+    }
+
+    const result = await resolveTextingEventAttachments(events, descriptors, {
+      attachmentsRootDir: options.attachmentsRootDir,
+      isMapperAttachmentsEnabled: (convId) =>
+        activeMapper.isConversationAttachmentsEnabled(convId),
+      getCachedPolicy: () => activeRuntime.policySync.getCachedPolicy(),
+      shouldAllowUploads: () =>
+        !stopped &&
+        !wiped &&
+        targetEpoch === sessionEpoch &&
+        !isEffectiveCapturePaused() &&
+        !activeRuntime.isWiped() &&
+        !activeRuntime.isAuthPaused() &&
+        !activeRuntime.updateGate.isIngestionPaused() &&
+        !store?.isClosed(),
+      isRuntimeHalted: () =>
+        stopped ||
+        wiped ||
+        targetEpoch !== sessionEpoch ||
+        activeRuntime.isWiped() ||
+        Boolean(store?.isClosed()),
+      client: activeRuntime.client,
+      handleApiError: (err) => activeRuntime.errorHandler.handleError(err),
+      onAttachmentError: (code) => {
+        if (stopped || wiped || targetEpoch !== sessionEpoch) return;
+        lastError = code;
+        options.onError?.(Object.assign(new Error(code), { code }));
+        emitUiState();
+      },
+      fetchImpl: options.fetchImpl,
+      now,
+    });
+
+    if (result.aborted || targetEpoch !== sessionEpoch) {
+      return false;
+    }
+    return await enqueueEventsInOrder(result.events);
+  };
+
   const handleSchemaUnsupported = async (err: ChatDbSchemaUnsupportedError): Promise<void> => {
     closeReader();
     schemaUnsupported = true;
@@ -1119,7 +1186,11 @@ export async function startTextingConnectorService(
     }
   };
 
-  const runBackfillWindow = async (days: number, anchorDate: Date): Promise<number> => {
+  const runBackfillWindow = async (
+    days: number,
+    anchorDate: Date,
+    targetEpoch: number,
+  ): Promise<number> => {
     if (!reader || !mapper || isStoreUnavailable() || !shouldEmitConversations()) {
       return readSyncCursor().lastRowId;
     }
@@ -1156,7 +1227,8 @@ export async function startTextingConnectorService(
     }
 
     const historyEvents = mapper.mapHistoryBatch({ rows: collectedRows });
-    const enqueued = await enqueueEventsInOrder(historyEvents);
+    const descriptors = extractTextingAttachmentDescriptors(collectedRows, historyEvents);
+    const enqueued = await resolveAndEnqueueBatch(historyEvents, descriptors, targetEpoch);
     if (isStoreUnavailable() || !reader || !mapper) {
       return readSyncCursor().lastRowId;
     }
@@ -1170,7 +1242,7 @@ export async function startTextingConnectorService(
     return maxRowId;
   };
 
-  const runSyncTickInternal = async (): Promise<void> => {
+  const runSyncTickInternal = async (targetEpoch: number): Promise<void> => {
     if (!reader || !mapper || isStoreUnavailable()) {
       return;
     }
@@ -1198,7 +1270,7 @@ export async function startTextingConnectorService(
         const syncPrefs = prefsStore!.getSyncSettings();
         let nextLastRowId: number;
         if (options.syncWindow?.mode === "backfill" || syncPrefs.mode === "backfill") {
-          nextLastRowId = await runBackfillWindow(syncPrefs.backfillDays, anchorDate);
+          nextLastRowId = await runBackfillWindow(syncPrefs.backfillDays, anchorDate, targetEpoch);
           if (isStoreUnavailable()) {
             return;
           }
@@ -1268,7 +1340,8 @@ export async function startTextingConnectorService(
 
           const events = mapper.mapMessageRow(row);
           if (events.length > 0) {
-            const enqueued = await enqueueEventsInOrder(events);
+            const descriptors = extractTextingAttachmentDescriptors([row], events);
+            const enqueued = await resolveAndEnqueueBatch(events, descriptors, targetEpoch);
             if (isStoreUnavailable()) {
               return;
             }
@@ -1319,7 +1392,7 @@ export async function startTextingConnectorService(
     }
   };
 
-  const runConsistencyResyncInternal = async (): Promise<void> => {
+  const runConsistencyResyncInternal = async (targetEpoch: number): Promise<void> => {
     if (
       !reader ||
       !mapper ||
@@ -1392,7 +1465,8 @@ export async function startTextingConnectorService(
         }
         const events = mapper.mapMessageRow(row);
         if (events.length > 0) {
-          const enqueued = await enqueueEventsInOrder(events);
+          const descriptors = extractTextingAttachmentDescriptors([row], events);
+          const enqueued = await resolveAndEnqueueBatch(events, descriptors, targetEpoch);
           if (isStoreUnavailable()) {
             return;
           }
@@ -1901,8 +1975,11 @@ export async function startTextingConnectorService(
                 ? "requires_reconnect"
                 : "reconnecting";
           await shell.setState({ status: nextStatus, statusDetail: undefined });
-          if (runtimeStarted && fdaStatus === "granted" && !isStoreUnavailable()) {
-            void enqueueOrderedTask(runSyncTickInternal);
+          if (runtimeStarted && !isStoreUnavailable()) {
+            await syncContactsInternal();
+            if (fdaStatus === "granted" && !isStoreUnavailable()) {
+              void enqueueOrderedTask(runSyncTickInternal);
+            }
           }
         }
         emitUiState();
@@ -2120,13 +2197,13 @@ export async function startTextingConnectorService(
     });
 
     if (next.mode === "backfill" && runtimeStarted && reader && !isEffectiveCapturePaused()) {
-      await enqueueOrderedTask(async () => {
+      await enqueueOrderedTask(async (targetEpoch) => {
         if (isStoreUnavailable()) {
           return;
         }
         const cursor = readSyncCursor();
         const anchor = new Date(now());
-        const nextRowId = await runBackfillWindow(next.backfillDays, anchor);
+        const nextRowId = await runBackfillWindow(next.backfillDays, anchor, targetEpoch);
         if (isStoreUnavailable()) {
           return;
         }
@@ -2321,9 +2398,12 @@ export async function startTextingConnectorService(
               : undefined;
     await shell.setState({ status: nextStatus, statusDetail: nextStatusDetail });
     if (runtime && runtimeStarted && !wiped && !runtime.isWiped() && !store.isClosed()) {
-      if (!isEffectiveCapturePaused() && !updateBlocked && fdaStatus === "granted") {
-        await runtime.drainNow().catch(() => {});
-        await enqueueOrderedTask(runSyncTickInternal);
+      if (!isEffectiveCapturePaused() && !updateBlocked) {
+        await syncContactsInternal();
+        if (!wiped && !runtime.isWiped() && !store.isClosed() && fdaStatus === "granted") {
+          await runtime.drainNow().catch(() => {});
+          await enqueueOrderedTask(runSyncTickInternal);
+        }
       }
       if (!wiped && !runtime.isWiped() && !store.isClosed()) {
         await runtime.heartbeatLoop
