@@ -1,6 +1,8 @@
 appId: com.mnevie.texting-connector.smoke
 productName: MnevieTextingConnectorSmoke
 asar: true
+asarUnpack:
+  - "**/*.node"
 directories:
   output: release-smoke
 files:
