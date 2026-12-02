@@ -22,7 +22,13 @@ export function validateTextingBatch(payload: unknown): IngestEventsBatchRequest
 }
 
 export { INGESTION_SCHEMA_VERSION };
+export * from "./contacts/contacts-adapter.js";
 export * from "./decoder/typedstream.js";
-export * from "./reader/schema-guard.js";
-export * from "./reader/chat-db-reader.js";
 export * from "./mapper/texting-to-ingest.js";
+export * from "./reader/chat-db-reader.js";
+export * from "./reader/schema-guard.js";
+export * from "./runtime/texting-connector-service.js";
+export * from "./store/texting-prefs.js";
+export * from "./store/texting-spool-store.js";
+export * from "./ui/control-window.js";
+export * from "./ui/ipc-types.js";

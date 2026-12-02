@@ -33,6 +33,16 @@ function runSmokeBinary(executablePath, args) {
   return result.stdout.trim();
 }
 
+function assertSmokePayload(json, label) {
+  assert.equal(json.ok, true, `${label}: ok !== true`);
+  assert.equal(json.protocolVersion, "2.0", `${label}: protocolVersion !== 2.0`);
+  assert.equal(json.storeOk, true, `${label}: storeOk !== true`);
+  assert.equal(json.chatDbProbeOk, true, `${label}: chatDbProbeOk !== true`);
+  assert.equal(json.contactsHelperPathOk, true, `${label}: contactsHelperPathOk !== true`);
+  assert.equal(json.uiSandboxOk, true, `${label}: uiSandboxOk !== true`);
+  assert.equal(json.updaterOk, true, `${label}: updaterOk !== true`);
+}
+
 const versionRes = spawnSync(electronPath, ["--version"], {
   cwd: root,
   encoding: "utf8",
@@ -51,8 +61,7 @@ const devLine = devStdout
   .find((l) => l.startsWith("{"));
 assert.ok(devLine, `Expected JSON smoke payload from ${entryPath}, got:\n${devStdout}`);
 const devJson = JSON.parse(devLine);
-assert.equal(devJson.ok, true);
-assert.equal(devJson.protocolVersion, "2.0");
+assertSmokePayload(devJson, "dist");
 console.log(`Electron dist smoke passed: ${devLine}`);
 
 const releaseSmokeDir = path.join(root, "release-smoke");
@@ -76,7 +85,6 @@ if (fs.existsSync(releaseSmokeDir)) {
     .find((l) => l.startsWith("{"));
   assert.ok(pkgLine, `Expected JSON smoke payload from packaged binary, got:\n${pkgStdout}`);
   const pkgJson = JSON.parse(pkgLine);
-  assert.equal(pkgJson.ok, true);
-  assert.equal(pkgJson.protocolVersion, "2.0");
+  assertSmokePayload(pkgJson, "packaged");
   console.log(`Packaged Electron smoke passed (${path.relative(root, packagedBinary)}): ${pkgLine}`);
 }

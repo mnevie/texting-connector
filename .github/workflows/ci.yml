@@ -56,3 +56,23 @@ jobs:
         env:
           MNEVIE_ELECTRON_SMOKE: "1"
         run: pnpm run smoke:electron
+
+      - name: Release packaging smoke (conditional signing)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: pnpm run package:release
+
+      - name: Verify release packaging outputs
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const files = fs.readdirSync("release");
+            console.log("release/ entries:", files);
+            if (!files.some((f) => f.endsWith(".dmg"))) throw new Error("Missing .dmg in release/");
+            if (!files.some((f) => f.endsWith(".zip"))) throw new Error("Missing .zip in release/");
+            if (!files.includes("latest-mac.yml")) throw new Error("Missing latest-mac.yml in release/");
+          '
+
+      - name: Re-verify Node tests after Electron packaging
+        run: pnpm run test
