@@ -56,6 +56,10 @@ const TEXT_EXTENSIONS = new Set([
   ".txt",
   ".toml",
   ".ini",
+  ".html",
+  ".css",
+  ".plist",
+  ".swift",
 ]);
 
 const FORBIDDEN_CONTENT_PATTERNS = [

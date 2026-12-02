@@ -1,0 +1,31 @@
+appId: com.mnevie.texting-connector
+productName: Mnevie Texting Connector
+asar: true
+asarUnpack:
+  - "**/*.node"
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**
+  - "!dist/native/**"
+  - package.json
+extraResources:
+  - from: dist/native
+    to: native
+extraMetadata:
+  main: dist/main.js
+publish:
+  - provider: generic
+    url: https://github.com/mnevie/texting-connector/releases/latest/download
+mac:
+  category: public.app-category.productivity
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.inherit.plist
+  extendInfo:
+    NSContactsUsageDescription: Mnevie Texting Connector uses macOS Contacts (optional) to display contact names instead of phone numbers and email addresses.
+  target:
+    - dmg
+    - zip

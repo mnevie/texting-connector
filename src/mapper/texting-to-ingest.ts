@@ -166,6 +166,36 @@ function shortHash(value: string): string {
   return crypto.createHash("sha256").update(value).digest("hex").slice(0, 8);
 }
 
+export function formatMetadataSourceEventId(params: {
+  prefix: string;
+  externalId: string;
+  digest: string;
+  sourceEventNonce?: string | number;
+}): string {
+  const rawNonce =
+    params.sourceEventNonce === undefined
+      ? ""
+      : String(params.sourceEventNonce).trim().slice(0, 64);
+  const suffix = rawNonce ? `:${params.digest}:${rawNonce}` : `:${params.digest}`;
+  const full = `${params.prefix}:${params.externalId}${suffix}`;
+  if (full.length <= MAX_EXTERNAL_ID_LEN) {
+    return full;
+  }
+  const hashedId = shortHash(params.externalId);
+  const compact = `${params.prefix}:${hashedId}${suffix}`;
+  if (compact.length <= MAX_EXTERNAL_ID_LEN) {
+    return compact;
+  }
+  const maxPrefixLen = Math.max(
+    1,
+    MAX_EXTERNAL_ID_LEN - 1 - hashedId.length - suffix.length,
+  );
+  return `${params.prefix.slice(0, maxPrefixLen)}:${hashedId}${suffix}`.slice(
+    0,
+    MAX_EXTERNAL_ID_LEN,
+  );
+}
+
 function toReadonlySet(
   input: ReadonlySet<string> | readonly string[] | undefined,
 ): ReadonlySet<string> {
@@ -632,6 +662,7 @@ export class TextingToIngestMapper {
     serviceName?: string | null;
     mode?: DeliveryMode;
     occurredAt?: Date;
+    sourceEventNonce?: string | number;
   }): AccountProfileEvent | null {
     const resolved = resolveSelfAccountFromHandles({
       accountLogin: params.accountLogin,
@@ -659,10 +690,12 @@ export class TextingToIngestMapper {
     );
 
     return {
-      sourceEventId: `txt_acct:${transport}:${resolved.externalId}:${digest}`.slice(
-        0,
-        MAX_EXTERNAL_ID_LEN,
-      ),
+      sourceEventId: formatMetadataSourceEventId({
+        prefix: `txt_acct:${transport}`,
+        externalId: resolved.externalId,
+        digest,
+        sourceEventNonce: params.sourceEventNonce,
+      }),
       kind: "account.profile",
       occurredAt: occurredAt.toISOString(),
       mode,
@@ -681,6 +714,7 @@ export class TextingToIngestMapper {
       transport?: MessageTransport;
       mode?: DeliveryMode;
       occurredAt?: Date;
+      sourceEventNonce?: string | number;
     } = {},
   ): IdentityObservedEvent[] {
     const transport = options.transport ?? "imessage";
@@ -732,10 +766,12 @@ export class TextingToIngestMapper {
       );
 
       events.push({
-        sourceEventId: `txt_id:address_book:${externalId}:${digest}`.slice(
-          0,
-          MAX_EXTERNAL_ID_LEN,
-        ),
+        sourceEventId: formatMetadataSourceEventId({
+          prefix: "txt_id:address_book",
+          externalId,
+          digest,
+          sourceEventNonce: options.sourceEventNonce,
+        }),
         kind: "identity.observed",
         occurredAt: occurredAt.toISOString(),
         mode,
@@ -805,6 +841,7 @@ export class TextingToIngestMapper {
     participantsComplete?: boolean;
     mode?: DeliveryMode;
     occurredAt?: Date;
+    sourceEventNonce?: string | number;
   }): ConversationUpsertedEvent {
     const { chat } = params;
     const externalId = (
@@ -886,10 +923,12 @@ export class TextingToIngestMapper {
         JSON.stringify({ externalId, type, title: title ?? null }),
       );
       return {
-        sourceEventId: `txt_conv_excl:${externalId}:${digest}`.slice(
-          0,
-          MAX_EXTERNAL_ID_LEN,
-        ),
+        sourceEventId: formatMetadataSourceEventId({
+          prefix: "txt_conv_excl",
+          externalId,
+          digest,
+          sourceEventNonce: params.sourceEventNonce,
+        }),
         kind: "conversation.upserted",
         occurredAt: occurredAt.toISOString(),
         mode,
@@ -911,10 +950,12 @@ export class TextingToIngestMapper {
     );
 
     return {
-      sourceEventId: `txt_conv:${externalId}:${digest}`.slice(
-        0,
-        MAX_EXTERNAL_ID_LEN,
-      ),
+      sourceEventId: formatMetadataSourceEventId({
+        prefix: "txt_conv",
+        externalId,
+        digest,
+        sourceEventNonce: params.sourceEventNonce,
+      }),
       kind: "conversation.upserted",
       occurredAt: occurredAt.toISOString(),
       mode,

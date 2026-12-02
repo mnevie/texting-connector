@@ -874,4 +874,77 @@ describe("TextingToIngestMapper (schemaVersion 2.0)", () => {
       tmp.cleanup();
     }
   });
+
+  it("appends sourceEventNonce without truncating digest/nonce and keeps <= 512 chars on long externalId", () => {
+    const t0 = Date.UTC(2026, 4, 12, 10, 0, 0);
+    const mapper = new TextingToIngestMapper({
+      now: () => t0,
+      syncWindow: createLiveSyncWindow(new Date(t0 - 10_000)),
+    });
+
+    const baseProfile = mapper.mapAccountProfile({
+      accountLogin: "p:+15550001111",
+      serviceName: "iMessage",
+    });
+    const noncedProfile = mapper.mapAccountProfile({
+      accountLogin: "p:+15550001111",
+      serviceName: "iMessage",
+      sourceEventNonce: "t1",
+    });
+    expect(baseProfile).not.toBeNull();
+    expect(noncedProfile).not.toBeNull();
+    expect(noncedProfile!.sourceEventId).toBe(`${baseProfile!.sourceEventId}:t1`);
+
+    const contacts = [
+      {
+        externalId: `cn_${"x".repeat(508)}`,
+        displayName: "Alex Rivera",
+        phones: ["+15557654321"],
+      },
+    ];
+    const baseContacts = mapper.mapAddressBookContacts(contacts);
+    const noncedContacts = mapper.mapAddressBookContacts(contacts, {
+      sourceEventNonce: "t2",
+    });
+    expect(baseContacts[0]!.sourceEventId.length).toBeLessThanOrEqual(512);
+    expect(noncedContacts[0]!.sourceEventId.length).toBeLessThanOrEqual(512);
+    expect(noncedContacts[0]!.sourceEventId.endsWith(":t2")).toBe(true);
+    expect(noncedContacts[0]!.sourceEventId).toBe(
+      `${baseContacts[0]!.sourceEventId}:t2`,
+    );
+
+    const longGuid = `iMessage;+;${"g".repeat(501)}`;
+    const longChat: ChatDbChatRow = {
+      rowId: 77,
+      guid: longGuid,
+      chatIdentifier: longGuid,
+      serviceName: "iMessage",
+      displayName: "Long Group",
+      style: 43,
+      groupId: "g77",
+      lastAddressedHandle: "+15550001111",
+      accountLogin: "p:+15550001111",
+    };
+    const baseConv = mapper.mapConversation({
+      chat: longChat,
+      participants: [
+        { rowId: 1, id: "+15557654321", service: "iMessage", uncanonicalizedId: null, country: null },
+      ],
+      participantsComplete: true,
+    });
+    const noncedConv = mapper.mapConversation({
+      chat: longChat,
+      participants: [
+        { rowId: 1, id: "+15557654321", service: "iMessage", uncanonicalizedId: null, country: null },
+      ],
+      participantsComplete: true,
+      sourceEventNonce: "t3",
+    });
+    assertValidProtocolEvents([baseProfile!, noncedProfile!, ...noncedContacts, baseConv, noncedConv]);
+    expect(baseConv.sourceEventId.length).toBeLessThanOrEqual(512);
+    expect(noncedConv.sourceEventId.length).toBeLessThanOrEqual(512);
+    expect(noncedConv.sourceEventId.startsWith("txt_conv:")).toBe(true);
+    expect(noncedConv.sourceEventId.endsWith(":t3")).toBe(true);
+    expect(noncedConv.sourceEventId).toBe(`${baseConv.sourceEventId}:t3`);
+  });
 });
