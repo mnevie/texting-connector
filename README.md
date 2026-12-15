@@ -1,3 +1,5 @@
+> **DECOMMISSIONED & ARCHIVED:** `mnevie/texting-connector` has been decommissioned and superseded by the unified Mnevie Desktop application ([`mnevie/messaging-connector`](https://github.com/mnevie/messaging-connector)).
+
 # Mnevie Texting Connector
 
 Open-source macOS Electron desktop app that reads Apple Messages (`chat.db` for iMessage, SMS, MMS, and RCS) locally on the user's Mac and sends policy-permitted events to the Mnevie Universal Ingestion API ([mnevie.com](https://mnevie.com)).
